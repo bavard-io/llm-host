@@ -6,10 +6,10 @@
   "license": "UNLICENSED",
   "type": "module",
   "engines": { "node": ">=24" },
-  "main": "./dist/main.js",
+  "main": "./dist/harness.js",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/main.ts src/harness.ts --bundle --platform=node --format=esm --target=node24 --outdir=dist --external:*.node",
+    "build": "esbuild src/harness.ts --bundle --platform=node --format=esm --target=node24 --outdir=dist --external:*.node",
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/*.test.ts"
   },
   "devDependencies": {
