@@ -1,0 +1,239 @@
+// N-API addon over the llama shim — spec 004 T008 (minimal: init, meta, load, free).
+// Rules (research R3, contract engine/contracts/llm-host.md):
+//  - model loading never runs on the JS thread (AsyncWorker);
+//  - errors are typed codes on a rejected promise ({code, message}); no C++ exception crosses N-API;
+//  - every shim-allocated string is freed; a model is freed when its context cannot be created.
+#include <napi.h>
+
+#include <cerrno>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <sys/stat.h>
+
+#include "llama_shim.h"
+
+namespace {
+
+struct Slot {
+  lls_model* model = nullptr;
+  lls_ctx* ctx = nullptr;
+};
+
+std::mutex g_mu;
+std::map<int32_t, Slot> g_slots;
+int32_t g_next_slot = 1;
+bool g_backend_ready = false;
+
+std::string take(char* s) {  // copy and free a shim string
+  std::string out = s ? s : "";
+  if (s) lls_free_string(s);
+  return out;
+}
+
+bool contains_ci(const std::string& hay, const char* needle) {
+  std::string h = hay, n = needle;
+  for (auto& c : h) c = static_cast<char>(tolower(c));
+  for (auto& c : n) c = static_cast<char>(tolower(c));
+  return h.find(n) != std::string::npos;
+}
+
+// Map a shim error message to a contract error code (llm-host/1).
+const char* classify(const std::string& msg, bool at_context) {
+  if (contains_ci(msg, "alloc") || contains_ci(msg, "memory") || contains_ci(msg, "oom")) {
+    return at_context ? "CONTEXT_TOO_LARGE" : "MODEL_LOAD_OOM";
+  }
+  if (contains_ci(msg, "vulkan") || contains_ci(msg, "metal") || contains_ci(msg, "gpu")) return "GPU_FAULT";
+  return "INTERNAL";
+}
+
+Napi::Object make_error(Napi::Env env, const std::string& code, const std::string& message) {
+  Napi::Object e = Napi::Object::New(env);
+  e.Set("code", code);
+  e.Set("message", message);
+  return e;
+}
+
+class LoadWorker : public Napi::AsyncWorker {
+ public:
+  LoadWorker(Napi::Env env, std::string path, int32_t gpu_layers, uint32_t n_ctx)
+      : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)), path_(std::move(path)),
+        gpu_layers_(gpu_layers), n_ctx_(n_ctx) {}
+
+  Napi::Promise Promise() { return deferred_.Promise(); }
+
+  void Execute() override {
+    struct stat st {};
+    if (stat(path_.c_str(), &st) != 0) {
+      code_ = "MODEL_NOT_FOUND";
+      message_ = path_ + ": " + std::strerror(errno);
+      return;
+    }
+    char* err = nullptr;
+    lls_model* m = lls_model_load2(path_.c_str(), gpu_layers_, &err);
+    if (!m) {
+      message_ = take(err);
+      code_ = classify(message_, false);
+      return;
+    }
+    err = nullptr;
+    lls_ctx* c = lls_ctx_create_ex(m, n_ctx_, &err);
+    if (!c) {
+      message_ = take(err);
+      code_ = classify(message_, true);
+      lls_model_free(m);  // the spike leaked the model here
+      return;
+    }
+    err = nullptr;
+    gpu_info_ = take(lls_model_gpu_info(m, &err));
+    if (err) lls_free_string(err);
+    context_size_ = lls_ctx_size(c);
+    const char* tpl = lls_chat_template(m);
+    has_template_ = tpl != nullptr;
+    std::lock_guard<std::mutex> lock(g_mu);
+    slot_ = g_next_slot++;
+    g_slots[slot_] = Slot{m, c};
+  }
+
+  void OnOK() override {
+    Napi::Env env = Env();
+    if (!code_.empty()) {
+      deferred_.Reject(make_error(env, code_, message_));
+      return;
+    }
+    Napi::Object r = Napi::Object::New(env);
+    r.Set("slot", slot_);
+    r.Set("contextSize", context_size_);
+    r.Set("gpuInfo", gpu_info_);  // JSON {gpuLayers, layersTotal, device}
+    r.Set("hasChatTemplate", has_template_);
+    deferred_.Resolve(r);
+  }
+
+  void OnError(const Napi::Error& e) override { deferred_.Reject(make_error(Env(), "INTERNAL", e.Message())); }
+
+ private:
+  Napi::Promise::Deferred deferred_;
+  std::string path_;
+  int32_t gpu_layers_;
+  uint32_t n_ctx_;
+  std::string code_, message_, gpu_info_;
+  int32_t slot_ = 0;
+  int32_t context_size_ = 0;
+  bool has_template_ = false;
+};
+
+class MetaWorker : public Napi::AsyncWorker {
+ public:
+  MetaWorker(Napi::Env env, std::string path)
+      : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)), path_(std::move(path)) {}
+  Napi::Promise Promise() { return deferred_.Promise(); }
+  void Execute() override {
+    char* err = nullptr;
+    char* json = lls_gguf_meta(path_.c_str(), &err);
+    if (!json) {
+      message_ = take(err);
+      if (message_.empty()) message_ = "could not read GGUF header";
+      return;
+    }
+    if (err) lls_free_string(err);
+    json_ = take(json);
+  }
+  void OnOK() override {
+    if (json_.empty()) {
+      deferred_.Reject(make_error(Env(), "MODEL_NOT_FOUND", path_ + ": " + message_));
+      return;
+    }
+    deferred_.Resolve(Napi::String::New(Env(), json_));
+  }
+  void OnError(const Napi::Error& e) override { deferred_.Reject(make_error(Env(), "INTERNAL", e.Message())); }
+
+ private:
+  Napi::Promise::Deferred deferred_;
+  std::string path_, json_, message_;
+};
+
+// init(backendDir: string, gpuDir?: string): {version}
+Napi::Value Init(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsString()) {
+    Napi::TypeError::New(env, "init(backendDir, gpuDir?)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  std::string dir = info[0].As<Napi::String>();
+  if (!g_backend_ready) {
+    lls_backend_init(dir.c_str());
+    if (info.Length() > 1 && info[1].IsString()) {
+      std::string gpu = info[1].As<Napi::String>();
+      lls_backend_init_gpu(gpu.c_str());  // caller runs lls_probe first (classic feature 029 rule)
+    }
+    g_backend_ready = true;
+  }
+  Napi::Object r = Napi::Object::New(env);
+  r.Set("version", lls_version());
+  return r;
+}
+
+// meta(path): Promise<string JSON>
+Napi::Value Meta(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsString()) {
+    Napi::TypeError::New(env, "meta(path)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  auto* w = new MetaWorker(env, info[0].As<Napi::String>());
+  Napi::Promise p = w->Promise();
+  w->Queue();
+  return p;
+}
+
+// load(path, gpuLayers, contextSize): Promise<{slot, contextSize, gpuInfo, hasChatTemplate}>
+Napi::Value Load(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 3 || !info[0].IsString() || !info[1].IsNumber() || !info[2].IsNumber()) {
+    Napi::TypeError::New(env, "load(path, gpuLayers, contextSize)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  if (!g_backend_ready) {
+    Napi::Error::New(env, "init() must be called first").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  auto* w = new LoadWorker(env, info[0].As<Napi::String>(), info[1].As<Napi::Number>().Int32Value(),
+                           info[2].As<Napi::Number>().Uint32Value());
+  Napi::Promise p = w->Promise();
+  w->Queue();
+  return p;
+}
+
+// free(slot): boolean
+Napi::Value Free(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsNumber()) {
+    Napi::TypeError::New(env, "free(slot)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  int32_t slot = info[0].As<Napi::Number>().Int32Value();
+  Slot s;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_slots.find(slot);
+    if (it == g_slots.end()) return Napi::Boolean::New(env, false);
+    s = it->second;
+    g_slots.erase(it);
+  }
+  lls_ctx_free(s.ctx);
+  lls_model_free(s.model);
+  return Napi::Boolean::New(env, true);
+}
+
+Napi::Object Register(Napi::Env env, Napi::Object exports) {
+  exports.Set("init", Napi::Function::New(env, Init));
+  exports.Set("meta", Napi::Function::New(env, Meta));
+  exports.Set("load", Napi::Function::New(env, Load));
+  exports.Set("free", Napi::Function::New(env, Free));
+  return exports;
+}
+
+}  // namespace
+
+NODE_API_MODULE(llama_addon, Register)

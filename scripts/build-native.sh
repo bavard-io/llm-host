@@ -39,8 +39,10 @@ addon=$src/addon
 if [ -f "$addon/CMakeLists.txt" ] && [ -x "$addon/node_modules/.bin/cmake-js" ]; then
   # one tree with Electron headers so the addon and the libs it links come from the same configure
   ev=$(python3 -c "import json;print(json.load(open('$root/versions.json'))['electron']['version'])")
-  (cd "$addon" && ./node_modules/.bin/cmake-js build --directory "$src" --out "$build" \
-     --runtime electron --runtime-version "$ev" --config Release --parallel "$jobs")
+  # a tree configured without cmake-js (or for another Electron) has no addon target: start it over
+  if [ -f "$build/CMakeCache.txt" ] && ! grep -q "^CMAKE_JS_VERSION" "$build/CMakeCache.txt"; then rm -rf "$build"; fi
+  cjs=(--directory "$src" --out "$build" --runtime electron --runtime-version "$ev" --config Release)
+  (cd "$addon" && ./node_modules/.bin/cmake-js configure "${cjs[@]}" && ./node_modules/.bin/cmake-js build "${cjs[@]}" --parallel "$jobs")
 else
   cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release
   cmake --build "$build" --config Release -j "$jobs"
