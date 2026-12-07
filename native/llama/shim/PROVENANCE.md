@@ -9,3 +9,9 @@ model) are made in this repository and reviewed here. The classic repository is 
 
 Not copied: the classic `CMakeLists.txt` (it also builds the classic script host, which spec 004 does not port — scripts run
 through the fabric service kernels). The build for these sources is `engine/native/llama/CMakeLists.txt`.
+
+## Changes made here
+
+| Date | Change | Why |
+|---|---|---|
+| 2026-12-07 | `lls_model_load3(path, n_gpu_layers, flags, err)` with `LLS_LOAD_NO_REPACK`; `lls_model_load2` now calls it with defaults | spec 004 gate G1: CPU repack allocation traps inside Electron processes (`specs/004-classic-full-move/evidence/g1-7b-load.md`) |

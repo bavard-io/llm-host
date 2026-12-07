@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 type Addon = {
   init(dir: string, gpuDir?: string): { version: string };
-  load(path: string, gpuLayers: number, ctx: number): Promise<{ slot: number; contextSize: number; gpuInfo: string }>;
+  load(path: string, gpuLayers: number, ctx: number, options?: { repack?: boolean }): Promise<{ slot: number; contextSize: number; gpuInfo: string }>;
   free(slot: number): boolean;
 };
 
@@ -31,19 +31,20 @@ async function main(): Promise<void> {
   const ctx = Number(arg("ctx", "4096"));
   const gpuLayers = Number(arg("gpu-layers", "0"));
   const processType = arg("process-type", process.versions.electron ? "electron-node-mode" : "node");
+  const repack = arg("repack", "0") === "1";
   const require = createRequire(import.meta.url);
   const addon = require(join(nativeDir, "llama_addon.node")) as Addon;
   addon.init(nativeDir, gpuLayers !== 0 ? join(nativeDir, "gpu") : undefined);
   const t0 = performance.now();
   try {
-    const r = await addon.load(model, gpuLayers, ctx);
+    const r = await addon.load(model, gpuLayers, ctx, { repack });
     const loadMs = Math.round(performance.now() - t0);
     const rssMiB = Math.round(process.memoryUsage().rss / 2 ** 20);
     addon.free(r.slot);
-    emit({ processType, ok: true, loadMs, rssMiB, contextSize: r.contextSize, gpuInfo: JSON.parse(r.gpuInfo), pid: process.pid });
+    emit({ processType, repack, ok: true, loadMs, rssMiB, contextSize: r.contextSize, gpuInfo: JSON.parse(r.gpuInfo), pid: process.pid });
   } catch (e) {
     const err = e as { code?: string; message?: string };
-    emit({ processType, ok: false, code: err.code ?? "INTERNAL", message: err.message ?? String(e), pid: process.pid });
+    emit({ processType, repack, ok: false, code: err.code ?? "INTERNAL", message: err.message ?? String(e), pid: process.pid });
   }
 }
 

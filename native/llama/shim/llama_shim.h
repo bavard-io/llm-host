@@ -51,6 +51,13 @@ LLS_API lls_model * lls_model_load(const char * path, char ** err);
 LLS_API lls_model * lls_model_load2(const char * path,
                                     int32_t n_gpu_layers, char ** err);
 
+// spec 004 (owned here since dbc3756): load with option flags.
+//   LLS_LOAD_NO_REPACK: no CPU weight-repack buffers (use_extra_bufts = false). Required inside Electron processes,
+//   where the multi-GB repack allocation traps in Chromium's allocator (spec 004 evidence g1-7b-load.md).
+#define LLS_LOAD_DEFAULT   0u
+#define LLS_LOAD_NO_REPACK 1u
+LLS_API lls_model * lls_model_load3(const char * path, int32_t n_gpu_layers,
+                                    uint32_t flags, char ** err);
 // shim-allocated JSON describing where the model landed:
 //   {"gpuLayers":<int>, "layersTotal":<int>, "device":<string|null>}
 // gpuLayers is the effective request clamped to the model's layer count

@@ -57,9 +57,9 @@ Napi::Object make_error(Napi::Env env, const std::string& code, const std::strin
 
 class LoadWorker : public Napi::AsyncWorker {
  public:
-  LoadWorker(Napi::Env env, std::string path, int32_t gpu_layers, uint32_t n_ctx)
+  LoadWorker(Napi::Env env, std::string path, int32_t gpu_layers, uint32_t n_ctx, uint32_t flags)
       : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)), path_(std::move(path)),
-        gpu_layers_(gpu_layers), n_ctx_(n_ctx) {}
+        gpu_layers_(gpu_layers), n_ctx_(n_ctx), flags_(flags) {}
 
   Napi::Promise Promise() { return deferred_.Promise(); }
 
@@ -71,7 +71,7 @@ class LoadWorker : public Napi::AsyncWorker {
       return;
     }
     char* err = nullptr;
-    lls_model* m = lls_model_load2(path_.c_str(), gpu_layers_, &err);
+    lls_model* m = lls_model_load3(path_.c_str(), gpu_layers_, flags_, &err);
     if (!m) {
       message_ = take(err);
       code_ = classify(message_, false);
@@ -117,6 +117,7 @@ class LoadWorker : public Napi::AsyncWorker {
   std::string path_;
   int32_t gpu_layers_;
   uint32_t n_ctx_;
+  uint32_t flags_;
   std::string code_, message_, gpu_info_;
   int32_t slot_ = 0;
   int32_t context_size_ = 0;
@@ -187,7 +188,8 @@ Napi::Value Meta(const Napi::CallbackInfo& info) {
   return p;
 }
 
-// load(path, gpuLayers, contextSize): Promise<{slot, contextSize, gpuInfo, hasChatTemplate}>
+// load(path, gpuLayers, contextSize, options?: {repack?: boolean}): Promise<{slot, contextSize, gpuInfo, hasChatTemplate}>
+// repack defaults to false: CPU weight repacking traps inside Electron processes (gate G1); callers opt in explicitly.
 Napi::Value Load(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 3 || !info[0].IsString() || !info[1].IsNumber() || !info[2].IsNumber()) {
@@ -198,8 +200,13 @@ Napi::Value Load(const Napi::CallbackInfo& info) {
     Napi::Error::New(env, "init() must be called first").ThrowAsJavaScriptException();
     return env.Undefined();
   }
+  uint32_t flags = LLS_LOAD_NO_REPACK;
+  if (info.Length() > 3 && info[3].IsObject()) {
+    Napi::Value r = info[3].As<Napi::Object>().Get("repack");
+    if (r.IsBoolean() && r.As<Napi::Boolean>().Value()) flags = LLS_LOAD_DEFAULT;
+  }
   auto* w = new LoadWorker(env, info[0].As<Napi::String>(), info[1].As<Napi::Number>().Int32Value(),
-                           info[2].As<Napi::Number>().Uint32Value());
+                           info[2].As<Napi::Number>().Uint32Value(), flags);
   Napi::Promise p = w->Promise();
   w->Queue();
   return p;

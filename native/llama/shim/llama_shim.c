@@ -110,6 +110,14 @@ lls_model * lls_model_load(const char * path, char ** err) {
 
 lls_model * lls_model_load2(const char * path, int32_t n_gpu_layers,
                             char ** err) {
+    return lls_model_load3(path, n_gpu_layers, LLS_LOAD_DEFAULT, err);
+}
+
+/* spec 004 G1 (causerie-code): flags select load options. LLS_LOAD_NO_REPACK turns off the CPU weight-repack buffers
+ * (llama_model_params.use_extra_bufts): inside Electron processes the multi-GB repack allocation goes through
+ * PartitionAlloc's posix_memalign and traps (SIGTRAP), see specs/004-classic-full-move/evidence/g1-7b-load.md. */
+lls_model * lls_model_load3(const char * path, int32_t n_gpu_layers,
+                            uint32_t flags, char ** err) {
     if (path == NULL || path[0] == '\0') {
         set_err(err, "model path is empty");
         return NULL;
@@ -118,6 +126,9 @@ lls_model * lls_model_load2(const char * path, int32_t n_gpu_layers,
 
     struct llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = n_gpu_layers;
+    if (flags & LLS_LOAD_NO_REPACK) {
+        mparams.use_extra_bufts = false;
+    }
     struct llama_model * handle = llama_model_load_from_file(path, mparams);
     if (handle == NULL) {
         set_err(err, "failed to load model file");
