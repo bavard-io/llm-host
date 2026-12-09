@@ -116,6 +116,8 @@ typedef struct lls_gen_params {
     int32_t  n_gpu_layers;   // reserved; choose layers in lls_model_load3
     int32_t  n_threads_batch;// 0 = n_threads when set, otherwise keep the context setting
     uint32_t n_batch;        // 0 = context n_batch; larger values are clamped to it
+    const char * grammar;  // optional GBNF grammar, borrowed only during begin/continue
+    const char * grammar_prefill; // optional prompt suffix already consumed by that grammar
 } lls_gen_params;
 
 // tokenizes the prompt, clears the KV cache, primes generation
@@ -128,6 +130,9 @@ LLS_API int lls_generate_begin(lls_ctx * c, const char * prompt,
 // returns 0 = prefix reused, 2 = fell back to full decode, nonzero = error
 LLS_API int lls_generate_continue(lls_ctx * c, const char * prompt,
                                   const lls_gen_params * p, char ** err);
+
+// prompt tokens reused from the KV mirror by the most recent begin/continue on this context; 0 after full decode/error
+LLS_API int32_t lls_generate_reused_tokens(lls_ctx * c);
 
 // token count for text (special tokens included); <= 0 on error
 LLS_API int32_t lls_token_count(lls_ctx * c, const char * text);

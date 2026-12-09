@@ -35,6 +35,8 @@ class GenParams(ctypes.Structure):
         ("n_gpu_layers", ctypes.c_int32),
         ("n_threads_batch", ctypes.c_int32),
         ("n_batch", ctypes.c_uint32),
+        ("grammar", ctypes.c_char_p),
+        ("grammar_prefill", ctypes.c_char_p),
     ]
 
 
@@ -67,7 +69,7 @@ def test_ex2_threads_batch_multiple_contexts_and_step_cancel(shim):
         assert ctx1 and ctx2, err.value
         assert shim.lls_ctx_size(ctx1) == shim.lls_ctx_size(ctx2) == 1024
         try:
-            gp = GenParams(0.0, 1.0, 0, 1.0, 42, 4, 2, 0, 2, 8)
+            gp = GenParams(0.0, 1.0, 0, 1.0, 42, 4, 2, 0, 2, 8, None, None)
             prompt = b"synthetic chunking prompt " * 24
             assert shim.lls_generate_begin(ctx1, prompt, ctypes.byref(gp), ctypes.byref(err)) == 0, err.value
             assert shim.lls_generate_begin(ctx2, b"another synthetic context", ctypes.byref(gp), ctypes.byref(err)) == 0, err.value

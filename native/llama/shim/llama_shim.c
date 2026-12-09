@@ -31,6 +31,7 @@ struct lls_ctx {
     int32_t kv_count; // number of valid entries in kv_tokens
     int32_t kv_cap; // allocated capacity
     atomic_int cancel_requested; // cross-thread cancellation flag
+    int32_t last_reused; // prompt tokens reused by the most recent generation start
 };
 
 static int backend_ready = 0;
@@ -312,6 +313,7 @@ static int gen_start(lls_ctx * c, const char * prompt,
     }
 
     atomic_store(&c->cancel_requested, 0);
+    c->last_reused = 0;
     if (p != NULL && p->n_threads > 0) {
         const int32_t tb = p->n_threads_batch > 0 ? p->n_threads_batch : p->n_threads;
         llama_set_n_threads(c->handle, p->n_threads, tb);
@@ -411,6 +413,38 @@ static int gen_start(lls_ctx * c, const char * prompt,
         set_err(err, "failed to create sampler");
         return 1;
     }
+    if (p != NULL && p->grammar != NULL && p->grammar[0] != '\0') {
+        struct llama_sampler * grammar =
+            llama_sampler_init_grammar(c->vocab, p->grammar, "root");
+        if (grammar == NULL) {
+            llama_sampler_free(smpl);
+            set_err(err, "failed to parse grammar");
+            return 1;
+        }
+        llama_sampler_chain_add(smpl, grammar);
+        if (p->grammar_prefill != NULL && p->grammar_prefill[0] != '\0') {
+            int32_t n_pre = llama_tokenize(c->vocab, p->grammar_prefill,
+                                           (int32_t) strlen(p->grammar_prefill), NULL, 0,
+                                           /* add_special */ false, /* parse_special */ true);
+            if (n_pre < 0) n_pre = -n_pre;
+            if (n_pre > 0) {
+                llama_token * pre = (llama_token *) malloc(sizeof(llama_token) * (size_t) n_pre);
+                if (pre == NULL) {
+                    llama_sampler_free(smpl);
+                    set_err(err, "out of memory");
+                    return 1;
+                }
+                if (llama_tokenize(c->vocab, p->grammar_prefill,
+                                   (int32_t) strlen(p->grammar_prefill), pre, n_pre,
+                                   /* add_special */ false, /* parse_special */ true) >= 0) {
+                    for (int32_t i = 0; i < n_pre; i++) {
+                        llama_sampler_accept(grammar, pre[i]);
+                    }
+                }
+                free(pre);
+            }
+        }
+    }
     // temperature <= 0 (or no params) keeps the greedy fast path; a sampling
     // chain is only built when real sampling is requested
     if (p == NULL || p->temperature <= 0.0f) {
@@ -440,6 +474,7 @@ static int gen_start(lls_ctx * c, const char * prompt,
     c->smpl = smpl;
     c->cur = llama_sampler_sample(smpl, c->handle, -1);
     c->generating = 1;
+    c->last_reused = reused ? lcp : 0;
     return reused ? 0 : 2;
 }
 
@@ -456,6 +491,10 @@ int lls_generate_continue(lls_ctx * c, const char * prompt,
 }
 
 // token count including special tokens; <= 0 on NULL/error
+int32_t lls_generate_reused_tokens(lls_ctx * c) {
+    return c == NULL ? 0 : c->last_reused;
+}
+
 int32_t lls_token_count(lls_ctx * c, const char * text) {
     if (c == NULL || text == NULL) {
         return -1;

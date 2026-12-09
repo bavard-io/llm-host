@@ -6,7 +6,7 @@ execute_process(
     OUTPUT_VARIABLE NODE_ADDON_API_DIR
     OUTPUT_STRIP_TRAILING_WHITESPACE)
 
-add_library(llama_addon SHARED src/addon.cc src/grammar.cc src/template.cc ${CMAKE_JS_SRC})
+add_library(llama_addon SHARED src/addon.cc src/grammar.cc src/template.cc src/slots.cc src/generate.cc ${CMAKE_JS_SRC})
 set_target_properties(llama_addon PROPERTIES PREFIX "" SUFFIX ".node")
 target_include_directories(llama_addon PRIVATE ${CMAKE_JS_INC} ${NODE_ADDON_API_DIR})
 target_compile_definitions(llama_addon PRIVATE NAPI_VERSION=8 NAPI_DISABLE_CPP_EXCEPTIONS NODE_ADDON_API_DISABLE_DEPRECATED)

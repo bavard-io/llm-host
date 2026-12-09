@@ -7,7 +7,6 @@
 
 #include <cerrno>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <string>
 #include <stdexcept>
@@ -15,17 +14,10 @@
 
 #include "llama_shim.h"
 #include "addon_util.h"
+#include "slots.h"
 
 namespace {
 
-struct Slot {
-  lls_model* model = nullptr;
-  lls_ctx* ctx = nullptr;
-};
-
-std::mutex g_mu;
-std::map<int32_t, Slot> g_slots;
-int32_t g_next_slot = 1;
 bool g_backend_ready = false;
 
 std::string take(char* s) {  // copy and free a shim string
@@ -93,9 +85,7 @@ class LoadWorker : public Napi::AsyncWorker {
     context_size_ = lls_ctx_size(c);
     const char* tpl = lls_chat_template(m);
     has_template_ = tpl != nullptr;
-    std::lock_guard<std::mutex> lock(g_mu);
-    slot_ = g_next_slot++;
-    g_slots[slot_] = Slot{m, c};
+    slot_ = slot_insert(m, c);
   }
 
   void OnOK() override {
@@ -223,13 +213,7 @@ Napi::Value Free(const Napi::CallbackInfo& info) {
   }
   int32_t slot = info[0].As<Napi::Number>().Int32Value();
   Slot s;
-  {
-    std::lock_guard<std::mutex> lock(g_mu);
-    auto it = g_slots.find(slot);
-    if (it == g_slots.end()) return Napi::Boolean::New(env, false);
-    s = it->second;
-    g_slots.erase(it);
-  }
+  if (!slot_take(slot, s)) return Napi::Boolean::New(env, false);
   lls_ctx_free(s.ctx);
   lls_model_free(s.model);
   return Napi::Boolean::New(env, true);
@@ -260,10 +244,16 @@ Napi::Value ApplyChatTemplate(const Napi::CallbackInfo& info) {
   }
   int32_t slot = info[0].As<Napi::Number>().Int32Value();
   try {
-    std::lock_guard<std::mutex> lock(g_mu);
-    auto it = g_slots.find(slot);
-    if (it == g_slots.end()) throw std::invalid_argument("unknown model slot");
-    return Napi::String::New(env, apply_chat_template_json(lls_model_llama(it->second.model), info[1].As<Napi::String>().Utf8Value()));
+    Slot s;
+    if (!slot_acquire(slot, s)) throw std::invalid_argument("unknown model slot");
+    try {
+      const std::string rendered = apply_chat_template_json(lls_model_llama(s.model), info[1].As<Napi::String>().Utf8Value());
+      slot_release(slot);
+      return Napi::String::New(env, rendered);
+    } catch (...) {
+      slot_release(slot);
+      throw;
+    }
   } catch (const std::exception& e) {
     Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
     return env.Undefined();
@@ -277,6 +267,7 @@ Napi::Object Register(Napi::Env env, Napi::Object exports) {
   exports.Set("free", Napi::Function::New(env, Free));
   exports.Set("grammarFromJsonSchema", Napi::Function::New(env, GrammarFromJsonSchema));
   exports.Set("applyChatTemplate", Napi::Function::New(env, ApplyChatTemplate));
+  register_generation(env, exports);
   return exports;
 }
 
