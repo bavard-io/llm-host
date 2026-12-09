@@ -33,6 +33,7 @@ extern "C" {
 
 typedef struct lls_model lls_model;
 typedef struct lls_ctx lls_ctx;
+struct llama_model;
 
 // static string; never freed
 LLS_API const char * lls_version(void);
@@ -71,6 +72,9 @@ LLS_API char * lls_model_gpu_info(lls_model * m, char ** err);
 // lls_backend_init scans. Call only after a successful external probe;
 // later calls and NULL dirs are handled (no-op).
 LLS_API void lls_backend_init_gpu(const char * dir);
+
+// borrowed llama.cpp model handle for the C++ addon (template/grammar helpers); never freed by the caller
+LLS_API struct llama_model * lls_model_llama(lls_model * m);
 
 // NULL-safe; must be called after all contexts are freed
 LLS_API void lls_model_free(lls_model * m);

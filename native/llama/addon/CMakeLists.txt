@@ -6,11 +6,11 @@ execute_process(
     OUTPUT_VARIABLE NODE_ADDON_API_DIR
     OUTPUT_STRIP_TRAILING_WHITESPACE)
 
-add_library(llama_addon SHARED src/addon.cc ${CMAKE_JS_SRC})
+add_library(llama_addon SHARED src/addon.cc src/grammar.cc src/template.cc ${CMAKE_JS_SRC})
 set_target_properties(llama_addon PROPERTIES PREFIX "" SUFFIX ".node")
 target_include_directories(llama_addon PRIVATE ${CMAKE_JS_INC} ${NODE_ADDON_API_DIR})
 target_compile_definitions(llama_addon PRIVATE NAPI_VERSION=8 NAPI_DISABLE_CPP_EXCEPTIONS NODE_ADDON_API_DISABLE_DEPRECATED)
-target_link_libraries(llama_addon PRIVATE llama_shim ${CMAKE_JS_LIB})
+target_link_libraries(llama_addon PRIVATE llama_shim llama-common ${CMAKE_JS_LIB})
 
 if(MSVC AND CMAKE_JS_NODELIB_DEF AND CMAKE_JS_NODELIB_TARGET)
     execute_process(COMMAND ${CMAKE_AR} /def:${CMAKE_JS_NODELIB_DEF} /out:${CMAKE_JS_NODELIB_TARGET} ${CMAKE_STATIC_LINKER_FLAGS})

@@ -10,9 +10,11 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <sys/stat.h>
 
 #include "llama_shim.h"
+#include "addon_util.h"
 
 namespace {
 
@@ -233,11 +235,48 @@ Napi::Value Free(const Napi::CallbackInfo& info) {
   return Napi::Boolean::New(env, true);
 }
 
+
+// grammarFromJsonSchema(schemaJson): string GBNF. Conversion is small and synchronous; generation uses it later on the worker.
+Napi::Value GrammarFromJsonSchema(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsString()) {
+    Napi::TypeError::New(env, "grammarFromJsonSchema(schemaJson)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  try {
+    return Napi::String::New(env, grammar_from_json_schema(info[0].As<Napi::String>().Utf8Value()));
+  } catch (const std::exception& e) {
+    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+}
+
+// applyChatTemplate(slot, requestJson): JSON string {prompt, grammar, ...}; see template.cc for the request shape.
+Napi::Value ApplyChatTemplate(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsString()) {
+    Napi::TypeError::New(env, "applyChatTemplate(slot, requestJson)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  int32_t slot = info[0].As<Napi::Number>().Int32Value();
+  try {
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_slots.find(slot);
+    if (it == g_slots.end()) throw std::invalid_argument("unknown model slot");
+    return Napi::String::New(env, apply_chat_template_json(lls_model_llama(it->second.model), info[1].As<Napi::String>().Utf8Value()));
+  } catch (const std::exception& e) {
+    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+}
+
 Napi::Object Register(Napi::Env env, Napi::Object exports) {
   exports.Set("init", Napi::Function::New(env, Init));
   exports.Set("meta", Napi::Function::New(env, Meta));
   exports.Set("load", Napi::Function::New(env, Load));
   exports.Set("free", Napi::Function::New(env, Free));
+  exports.Set("grammarFromJsonSchema", Napi::Function::New(env, GrammarFromJsonSchema));
+  exports.Set("applyChatTemplate", Napi::Function::New(env, ApplyChatTemplate));
   return exports;
 }
 

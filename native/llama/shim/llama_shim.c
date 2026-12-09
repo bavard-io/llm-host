@@ -187,6 +187,10 @@ char * lls_model_gpu_info(lls_model * m, char ** err) {
     return out;
 }
 
+struct llama_model * lls_model_llama(lls_model * m) {
+    return m == NULL ? NULL : m->handle;
+}
+
 void lls_model_free(lls_model * m) {
     if (m == NULL) {
         return;
