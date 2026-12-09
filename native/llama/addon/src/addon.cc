@@ -116,6 +116,64 @@ class LoadWorker : public Napi::AsyncWorker {
   bool has_template_ = false;
 };
 
+
+class CreateContextWorker : public Napi::AsyncWorker {
+ public:
+  CreateContextWorker(Napi::Env env, int32_t base_slot, uint32_t n_ctx)
+      : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)), base_slot_(base_slot), n_ctx_(n_ctx) {
+    base_held_ = slot_acquire(base_slot_, base_);
+  }
+
+  Napi::Promise Promise() { return deferred_.Promise(); }
+
+  void Execute() override {
+    if (!base_held_) {
+      code_ = "MODEL_NOT_FOUND";
+      message_ = "unknown model slot";
+      return;
+    }
+    lls_ctx_params params{};
+    params.n_ctx = n_ctx_;
+    char* err = nullptr;
+    lls_ctx* c = lls_ctx_create_ex2(base_.model, &params, &err);
+    if (!c) {
+      message_ = take(err);
+      code_ = classify(message_, true);
+      return;
+    }
+    context_size_ = lls_ctx_size(c);
+    slot_ = slot_insert(base_.model, c);
+  }
+
+  void OnOK() override {
+    if (base_held_) slot_release(base_slot_);
+    Napi::Env env = Env();
+    if (!code_.empty()) {
+      deferred_.Reject(make_error(env, code_, message_));
+      return;
+    }
+    Napi::Object r = Napi::Object::New(env);
+    r.Set("slot", slot_);
+    r.Set("contextSize", context_size_);
+    deferred_.Resolve(r);
+  }
+
+  void OnError(const Napi::Error& e) override {
+    if (base_held_) slot_release(base_slot_);
+    deferred_.Reject(make_error(Env(), "INTERNAL", e.Message()));
+  }
+
+ private:
+  Napi::Promise::Deferred deferred_;
+  int32_t base_slot_;
+  uint32_t n_ctx_;
+  Slot base_{};
+  bool base_held_ = false;
+  std::string code_, message_;
+  int32_t slot_ = 0;
+  int32_t context_size_ = 0;
+};
+
 class MetaWorker : public Napi::AsyncWorker {
  public:
   MetaWorker(Napi::Env env, std::string path)
@@ -204,6 +262,20 @@ Napi::Value Load(const Napi::CallbackInfo& info) {
   return p;
 }
 
+
+// createContext(slot, contextSize): Promise<{slot, contextSize}> — shares the already loaded model.
+Napi::Value CreateContext(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsNumber()) {
+    Napi::TypeError::New(env, "createContext(slot, contextSize)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  auto* w = new CreateContextWorker(env, info[0].As<Napi::Number>().Int32Value(), info[1].As<Napi::Number>().Uint32Value());
+  Napi::Promise p = w->Promise();
+  w->Queue();
+  return p;
+}
+
 // free(slot): boolean
 Napi::Value Free(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
@@ -215,7 +287,7 @@ Napi::Value Free(const Napi::CallbackInfo& info) {
   Slot s;
   if (!slot_take(slot, s)) return Napi::Boolean::New(env, false);
   lls_ctx_free(s.ctx);
-  lls_model_free(s.model);
+  if (s.last_model_ref) lls_model_free(s.model);
   return Napi::Boolean::New(env, true);
 }
 
@@ -265,6 +337,7 @@ Napi::Object Register(Napi::Env env, Napi::Object exports) {
   exports.Set("meta", Napi::Function::New(env, Meta));
   exports.Set("load", Napi::Function::New(env, Load));
   exports.Set("free", Napi::Function::New(env, Free));
+  exports.Set("createContext", Napi::Function::New(env, CreateContext));
   exports.Set("grammarFromJsonSchema", Napi::Function::New(env, GrammarFromJsonSchema));
   exports.Set("applyChatTemplate", Napi::Function::New(env, ApplyChatTemplate));
   register_generation(env, exports);

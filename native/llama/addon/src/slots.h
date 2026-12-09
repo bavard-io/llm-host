@@ -8,6 +8,7 @@ struct Slot {
   lls_model* model = nullptr;
   lls_ctx* ctx = nullptr;
   int active = 0;
+  bool last_model_ref = false;
 };
 
 bool slot_acquire(int32_t slot, Slot& out);
