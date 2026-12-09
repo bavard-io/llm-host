@@ -2,11 +2,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "llama_shim.h"
 #include "slots.h"
@@ -63,6 +67,64 @@ void call_js(Napi::Env env, Napi::Function callback, GenEvent* event) {
   delete event;
 }
 
+// One long-lived decode thread for every generation (issue #21). ggml's CPU backend is built with OpenMP, and
+// libgomp keeps a separate worker team per calling OS thread. AsyncWorker ran each generation on whichever libuv
+// pool thread was free, so after two generations several teams coexisted and contended for the cores: decode
+// tok/s fell ~35% from the third generation on (142 -> 92 on 8 cores). Pinning the pool to one thread
+// (UV_THREADPOOL_SIZE=1) removed the drop entirely; a longer libgomp spin made it worse. llama-server decodes on
+// one thread; so do we. Generations on different slots therefore run one after another (FIFO).
+class DecodeThread {
+ public:
+  void post(std::function<void()> job) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stopping_) return;
+      if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+      jobs_.push_back(std::move(job));
+    }
+    cv_.notify_one();
+  }
+
+  // Env teardown: queued jobs are dropped; the running one was cancelled by the caller and is joined.
+  void shutdown() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stopping_ = true;
+      jobs_.clear();
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  void run() {
+    for (;;) {
+      std::function<void()> job;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
+        if (jobs_.empty()) return;
+        job = std::move(jobs_.front());
+        jobs_.pop_front();
+      }
+      job();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> jobs_;
+  bool stopping_ = false;
+  std::thread thread_;
+};
+
+// Leaked on purpose: a joinable std::thread destroyed at exit() calls std::terminate, and env cleanup hooks
+// are not guaranteed to run on process.exit().
+DecodeThread& decode_thread() {
+  static DecodeThread* instance = new DecodeThread();
+  return *instance;
+}
+
 size_t utf8_complete_len(const std::string& s) {
   size_t i = 0;
   size_t complete = 0;
@@ -97,17 +159,17 @@ size_t utf8_complete_len(const std::string& s) {
   return complete;
 }
 
-class GenerateWorker : public Napi::AsyncWorker {
+class GenerateJob {
  public:
-  GenerateWorker(Napi::Env env, std::shared_ptr<GenState> state, Napi::ThreadSafeFunction tsfn,
-                 std::string prompt, lls_gen_params params, bool reuse, std::string grammar, std::string grammar_prefill)
-      : Napi::AsyncWorker(env), state_(std::move(state)), tsfn_(tsfn), prompt_(std::move(prompt)),
+  GenerateJob(std::shared_ptr<GenState> state, Napi::ThreadSafeFunction tsfn,
+              std::string prompt, lls_gen_params params, bool reuse, std::string grammar, std::string grammar_prefill)
+      : state_(std::move(state)), tsfn_(tsfn), prompt_(std::move(prompt)),
         params_(params), reuse_(reuse), grammar_(std::move(grammar)), grammar_prefill_(std::move(grammar_prefill)) {
     params_.grammar = grammar_.empty() ? nullptr : grammar_.c_str();
     params_.grammar_prefill = grammar_prefill_.empty() ? nullptr : grammar_prefill_.c_str();
   }
 
-  void Execute() override {
+  void Execute() {
     const auto started = std::chrono::steady_clock::now();
     try {
       if (state_->cancel_requested.load()) {
@@ -191,9 +253,6 @@ class GenerateWorker : public Napi::AsyncWorker {
       finish();
     }
   }
-
-  void OnOK() override {}
-  void OnError(const Napi::Error&) override {}
 
  private:
   static std::string take_error(char* err) {
@@ -314,8 +373,8 @@ Napi::Value GenerateStart(const Napi::CallbackInfo& info) {
 
   Napi::ThreadSafeFunction tsfn = Napi::ThreadSafeFunction::New(
       env, info[3].As<Napi::Function>(), "llama-generate", 0, 1);
-  auto* worker = new GenerateWorker(env, state, tsfn, info[1].As<Napi::String>().Utf8Value(), params, reuse, grammar, grammar_prefill);
-  worker->Queue();
+  auto job = std::make_shared<GenerateJob>(state, tsfn, info[1].As<Napi::String>().Utf8Value(), params, reuse, grammar, grammar_prefill);
+  decode_thread().post([job] { job->Execute(); });
   return Napi::Number::New(env, state->request_id);
 }
 
@@ -341,6 +400,20 @@ Napi::Value GenerateCancel(const Napi::CallbackInfo& info) {
 }  // namespace
 
 void register_generation(Napi::Env env, Napi::Object exports) {
+  // Stop the decode thread before the process tears down the llama contexts it may still be using.
+  napi_add_env_cleanup_hook(
+      env,
+      [](void*) {
+        {
+          std::lock_guard<std::mutex> lock(g_gen_mu);
+          for (auto& entry : g_requests) {
+            entry.second->cancel_requested.store(true);
+            lls_generate_cancel(entry.second->ctx);
+          }
+        }
+        decode_thread().shutdown();
+      },
+      nullptr);
   exports.Set("generateStart", Napi::Function::New(env, GenerateStart));
   exports.Set("generateCancel", Napi::Function::New(env, GenerateCancel));
 }
