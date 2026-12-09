@@ -1,0 +1,408 @@
+// llm-host process entrypoint (spec 004 T023/T024).
+import { createRequire } from "node:module";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { IpcServer, typedError } from "./ipc.ts";
+import { startHttpServer, ALIASES, type HttpGenerationRequest, type HttpGenerationResult } from "./http.ts";
+import { awaitProbe, startProbe, type GpuDeviceInfo } from "./device.ts";
+import { ModelSlots } from "./slots.ts";
+import { KvSnapshots, SnapshotStore, entryKey } from "./kv.ts";
+import { render, renderWithChatTemplate, type PromptTurn } from "./prompt.ts";
+import { DEFAULT_GENERATION, mergeParams, validateParams } from "./params.ts";
+
+interface NativeAddon {
+  init(backendDir: string, gpuDir?: string): { version: string };
+  meta(path: string): Promise<string>;
+  load(path: string, gpuLayers: number, contextSize: number, options?: { repack?: boolean }): Promise<{ slot: number; contextSize: number; gpuInfo?: string; hasChatTemplate?: boolean }>;
+  createContext(slot: number, contextSize: number): Promise<{ slot: number; contextSize: number }>;
+  free(slot: number): boolean;
+  tokenCount(slot: number, text: string): number;
+  stateSave(slot: number, path: string): Promise<boolean>;
+  stateLoad(slot: number, path: string): Promise<boolean>;
+  grammarFromJsonSchema(schemaJson: string): string;
+  applyChatTemplate(slot: number, requestJson: string): string;
+  generateStart(slot: number, prompt: string, params: Record<string, unknown>, onEvent: (event: NativeGenerateEvent) => void): number;
+  generateCancel(requestId: number): boolean;
+}
+
+interface NativeGenerateEvent {
+  type: "token" | "done" | "error";
+  requestId: number;
+  text?: string;
+  n?: number;
+  stats?: { promptTokens: number; genTokens: number; ttftMs: number; tokPerSec: number; reusedTokens: number };
+  code?: string;
+  message?: string;
+  partialText?: string;
+}
+
+const require = createRequire(import.meta.url);
+const nativeDir = process.env.CZ_NATIVE_DIR;
+const runtimeDir = process.env.CAUSERIE_RUNTIME_DIR;
+const appDataDir = process.env.APP_DATA_DIR;
+if (nativeDir === undefined || runtimeDir === undefined || appDataDir === undefined) {
+  console.error("CZ_NATIVE_DIR, CAUSERIE_RUNTIME_DIR and APP_DATA_DIR are required");
+  process.exit(2);
+}
+mkdirSync(runtimeDir, { recursive: true });
+mkdirSync(appDataDir, { recursive: true });
+
+const addon = require(join(nativeDir, "llama_addon.node")) as NativeAddon;
+addon.init(nativeDir, join(nativeDir, "gpu"));
+startProbe(nativeDir);
+const slots = new ModelSlots(addon);
+const kv = new KvSnapshots(new SnapshotStore(join(appDataDir, "kv")), addon, "llm-host/1");
+const testHooks = process.env.CAUSERIE_LLM_HOST_TEST_HOOKS === "1";
+let busy = false;
+let state: "starting" | "ready" | "restarting" | "failed" | "stopped" = "starting";
+let firstDevice = "CPU";
+let devices: GpuDeviceInfo[] = [];
+
+function sendIpc(message: Record<string, unknown>): void {
+  const p = process as NodeJS.Process & { send?: (message: Record<string, unknown>) => void };
+  if (typeof p.send === "function") p.send(message);
+}
+
+let ipc: IpcServer;
+const activeByRequest = new Map<string, { nativeId?: number; cancelRequested: boolean }>();
+const queues = new Map<number, Promise<void>>();
+const keySlots = new Map<string, number>();
+let nextInternalRequest = 1;
+
+function enqueue<T>(slot: number, work: () => Promise<T>): Promise<T> {
+  const prior = queues.get(slot) ?? Promise.resolve();
+  const result = prior.then(work);
+  queues.set(slot, result.then(() => undefined, () => undefined));
+  return result;
+}
+
+function classifyGenerationError(code: string | undefined, message: string | undefined): string {
+  if (code === "CANCELLED") return "CANCELLED";
+  const text = `${code ?? ""} ${message ?? ""}`.toLowerCase();
+  if (text.includes("context") || text.includes("kv") && text.includes("full")) return text.includes("kv") ? "KV_FULL" : "CONTEXT_TOO_LARGE";
+  return code === "KV_FULL" || code === "BUSY" || code === "INTERNAL" ? code : "INTERNAL";
+}
+
+async function probeDevices(): Promise<GpuDeviceInfo[]> {
+  const probe = await awaitProbe();
+  devices = probe.devices;
+  const first = probe.devices[0];
+  firstDevice = first === undefined ? "CPU" : `${first.backend}:${first.name}`;
+  return probe.devices;
+}
+
+async function modelMeta(path: string): Promise<Record<string, unknown>> {
+  try {
+    return JSON.parse(await addon.meta(path)) as Record<string, unknown>;
+  } catch (error) {
+    throw typedError("MODEL_NOT_FOUND", error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function loadModel(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const path = typeof params.path === "string" ? params.path : "";
+  if (path.length === 0 || !existsSync(path)) throw typedError("MODEL_NOT_FOUND", `model not found: ${path}`);
+  if (testHooks && typeof params._testFault === "string") throw typedError(params._testFault, "deterministic test fault");
+  const contextSize = typeof params.contextSize === "number" ? params.contextSize : 4096;
+  const gpuLayers = params.gpuLayers === "auto" || typeof params.gpuLayers === "number" ? params.gpuLayers : "auto";
+  const available = await probeDevices();
+  const device = gpuLayers === "auto" ? available[0] ?? null : null;
+  const meta = await modelMeta(path);
+  ipc.event("model.progress", { slot: 0, fraction: 0 });
+  const lease = await slots.acquire({ path, role: "packs", contextSize, gpuLayers, device });
+  const slot = lease.slot;
+  const gpuInfo = lease.gpuInfo.length > 0 ? (JSON.parse(lease.gpuInfo) as { gpuLayers?: number; layersTotal?: number; device?: string | null }) : {};
+  lease.release();
+  ipc.event("model.progress", { slot, fraction: 1 });
+  return {
+    slot,
+    device: gpuInfo.device ?? null,
+    gpuLayers: gpuInfo.gpuLayers ?? 0,
+    layersTotal: gpuInfo.layersTotal ?? meta.nLayer ?? 0,
+    contextSize: lease.contextSize,
+  };
+}
+
+async function renderPrompt(slot: number, messages: PromptTurn[], constraint: unknown): Promise<{ prompt: string; grammar?: string; grammarPrefill?: string }> {
+  const info = slots.slotInfo(slot);
+  if (info === null) throw typedError("MODEL_NOT_FOUND", "unknown model slot");
+  let grammar: string | undefined;
+  let schema: unknown;
+  if (typeof constraint === "object" && constraint !== null) {
+    const c = constraint as { type?: string; schema?: unknown; jsonSchema?: unknown; json_schema?: { schema?: unknown } };
+    schema = c.schema ?? c.jsonSchema ?? c.json_schema?.schema;
+    if (schema === undefined && c.type === "json_object") schema = { type: "object" };
+  }
+  if (schema !== undefined) grammar = addon.grammarFromJsonSchema(JSON.stringify(schema));
+  if (info.hasChatTemplate) {
+    try {
+      const prompt = await renderWithChatTemplate(messages, (request) => Promise.resolve(addon.applyChatTemplate(slot, request)));
+      return { prompt, ...(grammar !== undefined ? { grammar } : {}) };
+    } catch {
+      // Fall back below; a malformed embedded template must not prevent inference.
+    }
+  }
+  return { prompt: render(messages, false), ...(grammar !== undefined ? { grammar } : {}) };
+}
+
+interface GenerationRun {
+  requestKey: string;
+  slot: number;
+  prompt: string;
+  options: Record<string, unknown>;
+  reuse: boolean;
+  key?: { conversationId: string; roleKey: string };
+  onToken?: (text: string, n: number) => void;
+  onDone?: (stats: { promptTokens: number; genTokens: number; ttftMs: number; tokPerSec: number; reusedTokens: number }) => void;
+  onError?: (code: string, message: string, partialText: string) => void;
+}
+
+function startNativeGeneration(run: GenerationRun): Promise<string> {
+  return enqueue(run.slot, async () => {
+    const pin = slots.pinSlot(run.slot);
+    if (pin === null) throw typedError("MODEL_NOT_FOUND", "unknown model slot");
+    busy = true;
+    let content = "";
+    try {
+      if (run.key !== undefined) {
+        const restored = await kv.restore(run.slot, {
+          convId: run.key.conversationId,
+          roleKey: run.key.roleKey,
+          modelPath: pin.path,
+          fingerprint: pin.fingerprint,
+          ctxSize: pin.contextSize,
+        });
+        if (restored) run.reuse = true;
+      }
+      const active = activeByRequest.get(run.requestKey);
+      const donePromise = new Promise<string>((resolve, reject) => {
+        const nativeId = addon.generateStart(
+          run.slot,
+          run.prompt,
+          { ...run.options, reuse: run.reuse },
+          (event) => {
+            if (event.type === "token") {
+              const text = event.text ?? "";
+              content += text;
+              run.onToken?.(text, event.n ?? 0);
+              return;
+            }
+            if (event.type === "done" && event.stats !== undefined) {
+              run.onDone?.(event.stats);
+              resolve(content);
+              return;
+            }
+            const code = classifyGenerationError(event.code, event.message);
+            run.onError?.(code, event.message ?? "generation failed", event.partialText ?? content);
+            reject(Object.assign(new Error(event.message ?? "generation failed"), { code }));
+          },
+        );
+        if (active !== undefined) {
+          active.nativeId = nativeId;
+          if (active.cancelRequested) addon.generateCancel(nativeId);
+        }
+      });
+      const result = await donePromise;
+      if (run.key !== undefined) {
+        keySlots.set(entryKey(run.key.conversationId, run.key.roleKey), run.slot);
+        await kv.save(run.slot, {
+          convId: run.key.conversationId,
+          roleKey: run.key.roleKey,
+          modelPath: pin.path,
+          fingerprint: pin.fingerprint,
+          ctxSize: pin.contextSize,
+        });
+      }
+      return result;
+    } finally {
+      busy = false;
+      pin.release();
+    }
+  });
+}
+
+async function prepareGeneration(params: Record<string, unknown>): Promise<{ slot: number; prompt: string; options: Record<string, unknown>; key?: { conversationId: string; roleKey: string } }> {
+  if (testHooks && typeof params._testFault === "string") throw typedError(params._testFault, "deterministic test fault");
+  const slot = typeof params.slot === "number" ? params.slot : -1;
+  if (slots.slotInfo(slot) === null) throw typedError("MODEL_NOT_FOUND", "unknown model slot");
+  if (!Array.isArray(params.messages)) throw typedError("INTERNAL", "messages must be an array");
+  const messages = params.messages as PromptTurn[];
+  const merged = mergeParams(DEFAULT_GENERATION, (params.params ?? {}) as Partial<typeof DEFAULT_GENERATION>);
+  const invalid = validateParams(merged);
+  if (invalid !== null) throw typedError("INTERNAL", invalid);
+  const rendered = await renderPrompt(slot, messages, params.constraint);
+  const keyValue = typeof params.key === "object" && params.key !== null ? (params.key as { conversationId?: unknown; roleKey?: unknown }) : undefined;
+  const key = typeof keyValue?.conversationId === "string" && typeof keyValue.roleKey === "string" ? { conversationId: keyValue.conversationId, roleKey: keyValue.roleKey } : undefined;
+  return {
+    slot,
+    prompt: rendered.prompt,
+    options: {
+      temperature: merged.temperature,
+      topP: merged.topP,
+      topK: merged.topK,
+      repeatPenalty: merged.repeatPenalty,
+      seed: merged.seed,
+      maxTokens: merged.maxTokens,
+      ...(rendered.grammar !== undefined ? { grammar: rendered.grammar } : {}),
+      ...(rendered.grammarPrefill !== undefined ? { grammarPrefill: rendered.grammarPrefill } : {}),
+    },
+    ...(key !== undefined ? { key } : {}),
+  };
+}
+
+async function handleMethod(method: string, params: Record<string, unknown>): Promise<unknown> {
+  switch (method) {
+    case "engine.info":
+      return { version: "llm-host/1", device: firstDevice, devices, backends: ["CPU", devices.length > 0 ? "Vulkan" : null].filter((x) => x !== null), slots: slots.stats().entries };
+    case "model.meta":
+      return modelMeta(typeof params.path === "string" ? params.path : "");
+    case "model.load":
+      return loadModel(params);
+    case "model.unload": {
+      const slot = typeof params.slot === "number" ? params.slot : -1;
+      if (!slots.unloadSlot(slot)) throw typedError("MODEL_NOT_FOUND", "unknown or busy model slot");
+      return null;
+    }
+    case "tokens.count": {
+      const slot = typeof params.slot === "number" ? params.slot : -1;
+      const text = typeof params.text === "string" ? params.text : "";
+      if (slots.slotInfo(slot) === null) throw typedError("MODEL_NOT_FOUND", "unknown model slot");
+      return { count: addon.tokenCount(slot, text) };
+    }
+    case "generate.start": {
+      const requestId = typeof params.requestId === "string" ? params.requestId : `request-${nextInternalRequest++}`;
+      try {
+        const prepared = await prepareGeneration(params);
+        activeByRequest.set(requestId, { cancelRequested: false });
+        setImmediate(() => ipc.event("phase", { requestId, phase: "answer" }));
+        void startNativeGeneration({
+          requestKey: requestId,
+          slot: prepared.slot,
+          prompt: prepared.prompt,
+          options: prepared.options,
+          reuse: false,
+          ...(prepared.key !== undefined ? { key: prepared.key } : {}),
+          onToken: (text, n) => ipc.event("token.batch", { requestId, text, n }),
+          onDone: (stats) => {
+            ipc.event("generate.done", { requestId, stats });
+            activeByRequest.delete(requestId);
+          },
+          onError: (code, message, partialText) => {
+            ipc.event("generate.error", { requestId, code, message, partialText });
+            activeByRequest.delete(requestId);
+          },
+        }).catch(() => undefined);
+        return { accepted: true };
+      } catch (error) {
+        if (testHooks && typeof params._testFault === "string") throw error;
+        throw error;
+      }
+    }
+    case "generate.cancel": {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const active = activeByRequest.get(requestId);
+      if (active !== undefined) {
+        active.cancelRequested = true;
+        if (active.nativeId !== undefined) addon.generateCancel(active.nativeId);
+      }
+      return { status: "cancelled" };
+    }
+    case "state.save": {
+      const key = params.key as { conversationId?: string; roleKey?: string } | undefined;
+      if (typeof key?.conversationId !== "string" || typeof key.roleKey !== "string") throw typedError("INTERNAL", "state key required");
+      const slot = keySlots.get(entryKey(key.conversationId, key.roleKey));
+      const info = slot === undefined ? null : slots.slotInfo(slot);
+      if (slot === undefined || info === null) throw typedError("MODEL_NOT_FOUND", "no state for key");
+      await kv.save(slot, { convId: key.conversationId, roleKey: key.roleKey, modelPath: info.path, fingerprint: info.fingerprint, ctxSize: info.contextSize });
+      return null;
+    }
+    case "state.drop": {
+      const key = params.key as { conversationId?: string; roleKey?: string } | undefined;
+      if (typeof key?.conversationId !== "string" || typeof key.roleKey !== "string") throw typedError("INTERNAL", "state key required");
+      kv.drop(key.conversationId, key.roleKey);
+      return null;
+    }
+    default:
+      throw typedError("INTERNAL", `unknown method: ${method}`);
+  }
+}
+
+ipc = new IpcServer(sendIpc, handleMethod);
+process.on("message", (message) => {
+  void ipc.handle(message);
+});
+setInterval(() => {
+  ipc.event("heartbeat", { state, busy });
+}, 1000).unref();
+
+function findModelPath(): string | null {
+  if (typeof process.env.CAUSERIE_TEST_MODEL === "string" && existsSync(process.env.CAUSERIE_TEST_MODEL)) return process.env.CAUSERIE_TEST_MODEL;
+  const roots = [join(appDataDir ?? "", "models"), join(appDataDir ?? "", "data", "models")];
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    const file = readdirSync(root).find((name) => name.endsWith(".gguf"));
+    if (file !== undefined) return join(root, file);
+  }
+  return null;
+}
+
+let cachedAliasSlot: number | null = null;
+async function generateForAlias(request: HttpGenerationRequest): Promise<HttpGenerationResult> {
+  if (cachedAliasSlot === null || slots.slotInfo(cachedAliasSlot) === null) {
+    const path = findModelPath();
+    if (path === null) throw new Error("no local model is available for aliases");
+    const loaded = (await loadModel({ path, gpuLayers: "auto", contextSize: 16384 })) as { slot: number };
+    cachedAliasSlot = loaded.slot;
+  }
+  const slot = cachedAliasSlot;
+  const prepared = await prepareGeneration(
+    {
+      slot,
+      messages: request.messages,
+      params: { temperature: request.temperature ?? 0, maxTokens: request.maxTokens ?? 512 },
+      constraint: request.responseFormat,
+    },
+  );
+  const key = `http-${nextInternalRequest++}`;
+  activeByRequest.set(key, { cancelRequested: false });
+  let stats = { promptTokens: 0, genTokens: 0, ttftMs: 0, tokPerSec: 0, reusedTokens: 0 };
+  const content = await startNativeGeneration({
+    requestKey: key,
+    slot,
+    prompt: prepared.prompt,
+    options: prepared.options,
+    reuse: false,
+    ...(request.onToken !== undefined ? { onToken: (text: string) => request.onToken?.(text) } : {}),
+    onDone: (s) => {
+      stats = s;
+    },
+  });
+  activeByRequest.delete(key);
+  return { content, stats, model: request.alias };
+}
+
+async function main(): Promise<void> {
+  await probeDevices();
+  const http = await startHttpServer(
+    {
+      device: () => firstDevice,
+      contextTokens: () => 16384,
+      aliases: () => [...ALIASES],
+      generateForAlias,
+    },
+    runtimeDir ?? "",
+  );
+  state = "ready";
+  const shutdown = () => {
+    state = "stopped";
+    void http.close().finally(() => process.exit(0));
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+void main().catch((error) => {
+  state = "failed";
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+});

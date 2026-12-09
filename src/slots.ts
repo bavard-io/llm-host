@@ -226,6 +226,60 @@ export class ModelSlots {
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
+
+  pinSlot(slot: number): { path: string; fingerprint: string; contextSize: number; gpuInfo: string; hasChatTemplate: boolean; release(): void } | null {
+    for (const entry of this.models.values()) {
+      for (const context of entry.contexts.values()) {
+        if (context.slot !== slot) continue;
+        if (context.pinned >= 1) throw new SlotBusyError("model context is busy");
+        context.pinned++;
+        entry.lastUsed = this.now();
+        let released = false;
+        return {
+          path: entry.path,
+          fingerprint: entry.fingerprint,
+          contextSize: context.contextSize,
+          gpuInfo: entry.gpuInfo,
+          hasChatTemplate: entry.hasChatTemplate,
+          release: () => {
+            if (released) return;
+            released = true;
+            context.pinned = Math.max(0, context.pinned - 1);
+            entry.lastUsed = this.now();
+          },
+        };
+      }
+    }
+    return null;
+  }
+
+  unloadSlot(slot: number): boolean {
+    for (const entry of [...this.models.values()]) {
+      if (![...entry.contexts.values()].some((context) => context.slot === slot)) continue;
+      if ([...entry.contexts.values()].some((context) => context.pinned !== 0)) return false;
+      this.unloadEntry(entry);
+      return true;
+    }
+    return false;
+  }
+
+  slotInfo(slot: number): { path: string; fingerprint: string; contextSize: number; gpuInfo: string; hasChatTemplate: boolean } | null {
+    for (const entry of this.models.values()) {
+      for (const context of entry.contexts.values()) {
+        if (context.slot === slot) {
+          return {
+            path: entry.path,
+            fingerprint: entry.fingerprint,
+            contextSize: context.contextSize,
+            gpuInfo: entry.gpuInfo,
+            hasChatTemplate: entry.hasChatTemplate,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
   unload(path?: string): number {
     let count = 0;
     for (const entry of [...this.models.values()]) {

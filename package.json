@@ -5,11 +5,13 @@
   "private": true,
   "license": "UNLICENSED",
   "type": "module",
-  "engines": { "node": ">=24" },
-  "main": "./dist/harness.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./dist/main.js",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/harness.ts --bundle --platform=node --format=esm --target=node24 --outdir=dist --external:*.node",
+    "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node24 --outfile=dist/main.js --external:*.node && esbuild src/harness.ts --bundle --platform=node --format=esm --target=node24 --outdir=dist --external:*.node",
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/*.test.ts"
   },
   "devDependencies": {
