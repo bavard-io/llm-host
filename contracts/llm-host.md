@@ -40,6 +40,13 @@ Error codes: `MODEL_NOT_FOUND`, `MODEL_LOAD_OOM`, `CONTEXT_TOO_LARGE`, `GPU_FAUL
 Rules: model loads and decodes never run on the JS thread. A `GPU_FAULT` is latched per device. Snapshots are saved after each finished
 turn and restored on a cold `generate.start` with a matching key, fingerprint, context size and engine version.
 
+## Testability
+
+When `CAUSERIE_LLM_HOST_TEST_HOOKS=1` is set in the environment, `model.load` and `generate.start` may accept a test-only
+`_testFault` string naming one of the contract error codes. The process must return or emit that typed error without corrupting
+engine state, so contract tests can deterministically cover the whole error table. The hook is disabled in normal runs and must
+not change production behaviour.
+
 ## `local-llm/1` serving
 
 `llm-host` implements `engine/contracts/local-llm-endpoint.md` unchanged (aliases, `json_object` / `json_schema` via grammar, SSE,

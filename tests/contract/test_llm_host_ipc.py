@@ -26,6 +26,7 @@ class Bridge:
             "CAUSERIE_RUNTIME_DIR": str(tmp_path / "runtime"),
             "APP_DATA_DIR": str(tmp_path / "app-data"),
             "CZ_NATIVE_DIR": str(NATIVE),
+            "CAUSERIE_LLM_HOST_TEST_HOOKS": "1",
         }
         (tmp_path / "runtime").mkdir()
         (tmp_path / "app-data").mkdir()
@@ -180,6 +181,7 @@ def test_model_meta_load_generate_snapshot_token_count_and_unload(bridge):
     assert start["ok"] is True and start["result"] == {"accepted": True}, start
 
     batches = []
+    phases = []
     end = time.time() + 60
     done = None
     while time.time() < end and done is None:
@@ -189,6 +191,7 @@ def test_model_meta_load_generate_snapshot_token_count_and_unload(bridge):
             batches.append(evt)
         elif evt["event"] == "phase":
             assert evt["params"]["phase"] in {"plan", "answer"}
+            phases.append(evt["params"]["phase"])
         elif evt["event"] == "generate.done":
             done = evt
         elif evt["event"] == "generate.error":
@@ -198,6 +201,7 @@ def test_model_meta_load_generate_snapshot_token_count_and_unload(bridge):
     for key in ("promptTokens", "genTokens", "ttftMs", "tokPerSec", "reusedTokens"):
         assert key in stats, stats
     assert batches, "token.batch events missing"
+    assert phases, "phase events missing"
 
     key = {"conversationId": "contract", "roleKey": "writer"}
     assert bridge.reply(bridge.send("state.save", {"key": key}))["ok"] is True
@@ -251,6 +255,48 @@ def test_context_too_large_is_typed_error(bridge):
         bridge.event(
             "generate.error",
             lambda m: m.get("params", {}).get("requestId") == request_id and m["params"].get("code") == "CONTEXT_TOO_LARGE",
+            timeout=20,
+        )
+    bridge.reply(bridge.send("model.unload", {"slot": slot}))
+
+
+@model_required
+@pytest.mark.parametrize("code", ("MODEL_LOAD_OOM", "GPU_FAULT"))
+def test_model_load_test_faults_are_typed_errors(bridge, code):
+    reply = bridge.reply(
+        bridge.send("model.load", {"path": MODEL, "gpuLayers": "auto", "contextSize": 512, "_testFault": code}),
+        timeout=20,
+    )
+    assert_error(reply, code)
+
+
+@model_required
+@pytest.mark.parametrize("code", ("KV_FULL", "BUSY", "INTERNAL"))
+def test_generation_test_faults_are_typed_errors(bridge, code):
+    load = bridge.reply(bridge.send("model.load", {"path": MODEL, "gpuLayers": 0, "contextSize": 2048}), timeout=60)
+    assert load["ok"] is True, load
+    slot = load["result"]["slot"]
+    request_id = f"contract-fault-{code.lower()}"
+    start = bridge.reply(
+        bridge.send(
+            "generate.start",
+            {
+                "requestId": request_id,
+                "slot": slot,
+                "messages": [{"role": "user", "content": "synthetic"}],
+                "params": {"temperature": 0, "maxTokens": 8},
+                "_testFault": code,
+            },
+        ),
+        timeout=20,
+    )
+    if start.get("ok") is False:
+        assert_error(start, code)
+    else:
+        assert start["result"] == {"accepted": True}
+        bridge.event(
+            "generate.error",
+            lambda m: m.get("params", {}).get("requestId") == request_id and m["params"].get("code") == code,
             timeout=20,
         )
     bridge.reply(bridge.send("model.unload", {"slot": slot}))
