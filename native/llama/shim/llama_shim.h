@@ -75,9 +75,16 @@ LLS_API void lls_backend_init_gpu(const char * dir);
 // NULL-safe; must be called after all contexts are freed
 LLS_API void lls_model_free(lls_model * m);
 
-// one active context per model; NULL on failure, err is set.
+// several independent contexts may exist for one model (chat, packs, fusion). NULL on failure, err is set.
 // n_ctx == 0 -> 4096; effective = min(n_ctx, trained maximum) when the
 // model reports one (feature 030, contracts/ffi.md)
+typedef struct lls_ctx_params {
+    uint32_t n_ctx;          // 0 = 4096 capped by the trained maximum
+    int32_t  n_threads;      // 0 = llama default
+    int32_t  n_threads_batch;// 0 = n_threads when set, otherwise llama default
+    uint32_t n_batch;        // logical decode batch; 0 = llama default
+} lls_ctx_params;
+LLS_API lls_ctx * lls_ctx_create_ex2(lls_model * m, const lls_ctx_params * params, char ** err);
 LLS_API lls_ctx * lls_ctx_create_ex(lls_model * m, uint32_t n_ctx, char ** err);
 LLS_API lls_ctx * lls_ctx_create(lls_model * m, char ** err);
 
@@ -93,7 +100,7 @@ LLS_API int32_t lls_ctx_size(lls_ctx * c);
 
 // generation parameters for lls_generate_begin. p == NULL selects defaults
 // (greedy, 512-token cap honoring the LLS_MAX_GEN env override).
-// n_threads / n_gpu_layers are reserved and currently ignored.
+// n_threads and n_batch are honoured at generation start; n_gpu_layers is load-time only (reserved here).
 typedef struct lls_gen_params {
     float    temperature;    // 0.0-2.0; <= 0 selects greedy decoding
     float    top_p;          // 0.0-1.0; >= 1.0 = off
@@ -101,8 +108,10 @@ typedef struct lls_gen_params {
     float    repeat_penalty; // 1.0 = off
     uint32_t seed;           // 0 = random
     int32_t  max_tokens;     // 0 = no cap (bounded by context size)
-    int32_t  n_threads;      // reserved
-    int32_t  n_gpu_layers;   // reserved
+    int32_t  n_threads;      // 0 = keep the context setting
+    int32_t  n_gpu_layers;   // reserved; choose layers in lls_model_load3
+    int32_t  n_threads_batch;// 0 = n_threads when set, otherwise keep the context setting
+    uint32_t n_batch;        // 0 = context n_batch; larger values are clamped to it
 } lls_gen_params;
 
 // tokenizes the prompt, clears the KV cache, primes generation
@@ -119,8 +128,13 @@ LLS_API int lls_generate_continue(lls_ctx * c, const char * prompt,
 // token count for text (special tokens included); <= 0 on error
 LLS_API int32_t lls_token_count(lls_ctx * c, const char * text);
 
+// requests cancellation of the active generation. Safe from another thread.
+// lls_generate_begin/continue return 3 when cancelled between prompt chunks;
+// lls_step returns -2. The flag is reset by the next generate_begin/continue.
+LLS_API void lls_generate_cancel(lls_ctx * c);
+
 // 1 = token decoded (out_len = byte count; may be 0 for suppressed
-// control/unknown tokens), 0 = done, <0 = error
+// control/unknown tokens), 0 = done, -2 = cancelled, other <0 = error
 LLS_API int lls_step(lls_ctx * c, char * buf, size_t cap, size_t * out_len);
 
 // releases generation state; idempotent; NULL-safe

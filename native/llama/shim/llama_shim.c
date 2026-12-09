@@ -8,6 +8,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 
 #define LLS_VERSION "0.1.0"
 
@@ -29,6 +30,7 @@ struct lls_ctx {
     llama_token * kv_tokens; // copy of every token currently in KV (seq 0)
     int32_t kv_count; // number of valid entries in kv_tokens
     int32_t kv_cap; // allocated capacity
+    atomic_int cancel_requested; // cross-thread cancellation flag
 };
 
 static int backend_ready = 0;
@@ -195,7 +197,7 @@ void lls_model_free(lls_model * m) {
     free(m);
 }
 
-lls_ctx * lls_ctx_create_ex(lls_model * m, uint32_t n_ctx, char ** err) {
+lls_ctx * lls_ctx_create_ex2(lls_model * m, const lls_ctx_params * params, char ** err) {
     if (m == NULL) {
         set_err(err, "model is NULL");
         return NULL;
@@ -204,11 +206,26 @@ lls_ctx * lls_ctx_create_ex(lls_model * m, uint32_t n_ctx, char ** err) {
 
     struct llama_context_params cparams = llama_context_default_params();
     const int32_t train_ctx = llama_model_n_ctx_train(m->handle);
+    const uint32_t n_ctx = params != NULL ? params->n_ctx : 0;
     uint32_t want = n_ctx == 0 ? 4096 : n_ctx;
     if (train_ctx > 0 && (int32_t) want > train_ctx) {
         want = (uint32_t) train_ctx;
     }
     cparams.n_ctx = want;
+    if (params != NULL) {
+        if (params->n_batch > 0) {
+            cparams.n_batch = params->n_batch;
+            if (cparams.n_ubatch == 0 || cparams.n_ubatch > cparams.n_batch) {
+                cparams.n_ubatch = cparams.n_batch;
+            }
+        }
+        if (params->n_threads > 0) {
+            cparams.n_threads = params->n_threads;
+            cparams.n_threads_batch = params->n_threads_batch > 0 ? params->n_threads_batch : params->n_threads;
+        } else if (params->n_threads_batch > 0) {
+            cparams.n_threads_batch = params->n_threads_batch;
+        }
+    }
     struct llama_context * handle = llama_init_from_model(m->handle, cparams);
     if (handle == NULL) {
         set_err(err, "failed to create llama context");
@@ -223,6 +240,7 @@ lls_ctx * lls_ctx_create_ex(lls_model * m, uint32_t n_ctx, char ** err) {
     }
     c->handle = handle;
     c->vocab = llama_model_get_vocab(m->handle);
+    atomic_init(&c->cancel_requested, 0);
     c->kv_cap = (int32_t) llama_n_ctx(handle);
     c->kv_tokens =
         (llama_token *) malloc(sizeof(llama_token) * (size_t) c->kv_cap);
@@ -232,8 +250,19 @@ lls_ctx * lls_ctx_create_ex(lls_model * m, uint32_t n_ctx, char ** err) {
     return c;
 }
 
+lls_ctx * lls_ctx_create_ex(lls_model * m, uint32_t n_ctx, char ** err) {
+    const lls_ctx_params params = { n_ctx, 0, 0, 0 };
+    return lls_ctx_create_ex2(m, &params, err);
+}
+
 lls_ctx * lls_ctx_create(lls_model * m, char ** err) {
     return lls_ctx_create_ex(m, 0, err);
+}
+
+void lls_generate_cancel(lls_ctx * c) {
+    if (c != NULL) {
+        atomic_store(&c->cancel_requested, 1);
+    }
 }
 
 void lls_generate_end(lls_ctx * c) {
@@ -276,6 +305,12 @@ static int gen_start(lls_ctx * c, const char * prompt,
     if (prompt == NULL) {
         set_err(err, "prompt is NULL");
         return 1;
+    }
+
+    atomic_store(&c->cancel_requested, 0);
+    if (p != NULL && p->n_threads > 0) {
+        const int32_t tb = p->n_threads_batch > 0 ? p->n_threads_batch : p->n_threads;
+        llama_set_n_threads(c->handle, p->n_threads, tb);
     }
 
     const int32_t text_len = (int32_t) strlen(prompt);
@@ -328,9 +363,17 @@ static int gen_start(lls_ctx * c, const char * prompt,
     }
 
     // decode the non-reused suffix in n_batch-sized chunks
-    const uint32_t n_batch = llama_n_batch(c->handle);
+    uint32_t n_batch = llama_n_batch(c->handle);
+    if (p != NULL && p->n_batch > 0 && p->n_batch < n_batch) {
+        n_batch = p->n_batch;
+    }
     int32_t offset = reused ? lcp : 0;
     while (offset < n_tokens) {
+        if (atomic_load(&c->cancel_requested)) {
+            free(tokens);
+            set_err(err, "cancelled");
+            return 3;
+        }
         int32_t chunk = n_tokens - offset;
         if (chunk > (int32_t) n_batch) {
             chunk = (int32_t) n_batch;
@@ -399,7 +442,7 @@ static int gen_start(lls_ctx * c, const char * prompt,
 int lls_generate_begin(lls_ctx * c, const char * prompt,
                        const lls_gen_params * p, char ** err) {
     const int rc = gen_start(c, prompt, p, err, /* try_reuse */ 0);
-    return rc == 1 ? 1 : 0;
+    return rc == 2 ? 0 : rc;
 }
 
 // 0 = KV prefix reused, 2 = full decode fallback, 1 = error (err set)
@@ -423,6 +466,9 @@ int32_t lls_token_count(lls_ctx * c, const char * text) {
 int lls_step(lls_ctx * c, char * buf, size_t cap, size_t * out_len) {
     if (c == NULL || !c->generating || buf == NULL || out_len == NULL) {
         return -1;
+    }
+    if (atomic_load(&c->cancel_requested)) {
+        return -2;
     }
 
     if (llama_vocab_is_eog(c->vocab, c->cur) || c->n_gen >= c->max_gen) {
