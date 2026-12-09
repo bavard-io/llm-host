@@ -23,9 +23,9 @@ Requests `{id, method, params}`; replies `{id, ok:true, result}` or `{id, ok:fal
 |---|---|---|
 | `engine.info` | — | `{version, device, devices[], backends[], slots[]}` |
 | `model.meta` | `{path}` | GGUF header meta (no load) |
-| `model.load` | `{path, gpuLayers?: number \| "auto", contextSize, slot?}` | `{slot, device, gpuLayers, layersTotal, contextSize}` |
+| `model.load` | `{path, gpuLayers?: number \| "auto", contextSize, slot?, role?: "chat" \| "packs"}` | `{slot, device, gpuLayers, layersTotal, contextSize, hasChatTemplate?}` |
 | `model.unload` | `{slot}` | — |
-| `generate.start` | `{requestId, slot, key?: {conversationId, roleKey}, messages[], params, constraint?, mode?: "single" \| "fusion", planner?, executor?}` | `{accepted:true}` then events |
+| `generate.start` | `{requestId, slot, key?: {conversationId, roleKey}, messages[], params, constraint?, mode?: "single" \| "fusion", planner?, executor?}` or `{requestId, slot, key?, prompt, params}` | `{accepted:true}` then events |
 | `generate.cancel` | `{requestId}` | `{status:"cancelled"}` |
 | `state.save` / `state.drop` | `{key}` | — |
 | `tokens.count` | `{slot, text}` | `{count}` |
@@ -37,7 +37,7 @@ Events: `token.batch {requestId, text, n}` (≤ every 16 ms or 32 tokens), `phas
 Error codes: `MODEL_NOT_FOUND`, `MODEL_LOAD_OOM`, `CONTEXT_TOO_LARGE`, `GPU_FAULT` (next load uses CPU), `KV_FULL`, `CANCELLED`,
 `BUSY` (slot pinned and queue full), `INTERNAL`.
 
-Rules: model loads and decodes never run on the JS thread. A `GPU_FAULT` is latched per device. Snapshots are saved after each finished
+Rules: `role` selects the chat or pack context of a shared model and defaults to `packs`; there are at most those two contexts per model. The `prompt` form is the compatibility path used while the retained chat backend still renders ChatML itself; new callers use `messages` and the engine-owned renderer. Model loads and decodes never run on the JS thread. A `GPU_FAULT` is latched per device. Snapshots are saved after each finished
 turn and restored on a cold `generate.start` with a matching key, fingerprint, context size and engine version.
 
 ## Testability

@@ -203,6 +203,21 @@ def test_model_meta_load_generate_snapshot_token_count_and_unload(bridge):
     assert batches, "token.batch events missing"
     assert phases, "phase events missing"
 
+    raw_id = "contract-generate-raw"
+    raw_start = bridge.reply(
+        bridge.send(
+            "generate.start",
+            {
+                "requestId": raw_id,
+                "slot": slot,
+                "prompt": "User: Reply with the single word synthetic\nAssistant: ",
+                "params": {"temperature": 0, "maxTokens": 2, "seed": 1},
+            },
+        )
+    )
+    assert raw_start["ok"] is True and raw_start["result"] == {"accepted": True}, raw_start
+    bridge.event("generate.done", lambda m: m.get("params", {}).get("requestId") == raw_id, timeout=30)
+
     key = {"conversationId": "contract", "roleKey": "writer"}
     assert bridge.reply(bridge.send("state.save", {"key": key}))["ok"] is True
     assert bridge.reply(bridge.send("state.drop", {"key": key}))["ok"] is True

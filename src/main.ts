@@ -109,7 +109,8 @@ async function loadModel(params: Record<string, unknown>): Promise<Record<string
   const device = gpuLayers === "auto" ? available[0] ?? null : null;
   const meta = await modelMeta(path);
   ipc.event("model.progress", { slot: 0, fraction: 0 });
-  const lease = await slots.acquire({ path, role: "packs", contextSize, gpuLayers, device });
+  const role = params.role === "chat" ? "chat" : "packs";
+  const lease = await slots.acquire({ path, role, contextSize, gpuLayers, device });
   const slot = lease.slot;
   const gpuInfo = lease.gpuInfo.length > 0 ? (JSON.parse(lease.gpuInfo) as { gpuLayers?: number; layersTotal?: number; device?: string | null }) : {};
   lease.release();
@@ -120,6 +121,7 @@ async function loadModel(params: Record<string, unknown>): Promise<Record<string
     gpuLayers: gpuInfo.gpuLayers ?? 0,
     layersTotal: gpuInfo.layersTotal ?? meta.nLayer ?? 0,
     contextSize: lease.contextSize,
+    hasChatTemplate: lease.hasChatTemplate,
   };
 }
 
@@ -225,12 +227,13 @@ async function prepareGeneration(params: Record<string, unknown>): Promise<{ slo
   if (testHooks && typeof params._testFault === "string") throw typedError(params._testFault, "deterministic test fault");
   const slot = typeof params.slot === "number" ? params.slot : -1;
   if (slots.slotInfo(slot) === null) throw typedError("MODEL_NOT_FOUND", "unknown model slot");
-  if (!Array.isArray(params.messages)) throw typedError("INTERNAL", "messages must be an array");
-  const messages = params.messages as PromptTurn[];
+  const rawPrompt = typeof params.prompt === "string" ? params.prompt : null;
+  if (rawPrompt === null && !Array.isArray(params.messages)) throw typedError("INTERNAL", "messages must be an array");
+  const messages = (Array.isArray(params.messages) ? params.messages : []) as PromptTurn[];
   const merged = mergeParams(DEFAULT_GENERATION, (params.params ?? {}) as Partial<typeof DEFAULT_GENERATION>);
   const invalid = validateParams(merged);
   if (invalid !== null) throw typedError("INTERNAL", invalid);
-  const rendered = await renderPrompt(slot, messages, params.constraint);
+  const rendered = rawPrompt !== null ? { prompt: rawPrompt } : await renderPrompt(slot, messages, params.constraint);
   const keyValue = typeof params.key === "object" && params.key !== null ? (params.key as { conversationId?: unknown; roleKey?: unknown }) : undefined;
   const key = typeof keyValue?.conversationId === "string" && typeof keyValue.roleKey === "string" ? { conversationId: keyValue.conversationId, roleKey: keyValue.roleKey } : undefined;
   return {
