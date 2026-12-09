@@ -32,6 +32,7 @@ struct lls_ctx {
     int32_t kv_cap; // allocated capacity
     atomic_int cancel_requested; // cross-thread cancellation flag
     int32_t last_reused; // prompt tokens reused by the most recent generation start
+    int needs_decode; // cur was emitted by the last lls_step and is decoded at the start of the next one
 };
 
 static int backend_ready = 0;
@@ -364,7 +365,10 @@ static int gen_start(lls_ctx * c, const char * prompt,
         c->kv_count = lcp;
         reused = 1;
     } else {
-        llama_memory_clear(mem, true);
+        // metadata-only reset (T030): cells are emptied and positions reset, so stale K/V is never read.
+        // data=true zeroed the whole KV buffer on every request (~377 MB for a 16k context on a 135M
+        // model), a constant cost on every turn's TTFT; llama-server resets slots without zeroing too.
+        llama_memory_clear(mem, false);
         c->kv_count = 0;
     }
 
@@ -398,6 +402,7 @@ static int gen_start(lls_ctx * c, const char * prompt,
     free(tokens);
     c->pos = n_tokens;
     c->n_gen = 0;
+    c->needs_decode = 0;
     if (p != NULL) {
         c->max_gen = p->max_tokens > 0 ? p->max_tokens : INT32_MAX;
     } else {
@@ -506,6 +511,10 @@ int32_t lls_token_count(lls_ctx * c, const char * text) {
     return n < 0 ? -n : n;
 }
 
+// Emit-then-decode (T030): the sampled token's bytes are returned at once and the token is decoded at
+// the start of the next call, so the first visible token does not wait for an extra decode step
+// (llama-server streams each token as soon as it is sampled). The final emitted token is not decoded
+// into KV; the mirror tracks only decoded tokens, so prefix reuse stays exact.
 int lls_step(lls_ctx * c, char * buf, size_t cap, size_t * out_len) {
     if (c == NULL || !c->generating || buf == NULL || out_len == NULL) {
         return -1;
@@ -513,9 +522,25 @@ int lls_step(lls_ctx * c, char * buf, size_t cap, size_t * out_len) {
     if (atomic_load(&c->cancel_requested)) {
         return -2;
     }
+    *out_len = 0;
+
+    if (c->needs_decode) {
+        if (c->pos >= (int32_t) llama_n_ctx(c->handle)) {
+            return 0; // KV full: end cleanly, not an error
+        }
+        if (llama_decode(c->handle, llama_batch_get_one(&c->cur, 1)) != 0) {
+            return -1;
+        }
+        kv_append(c, c->cur);
+        c->pos += 1;
+        c->needs_decode = 0;
+        c->cur = llama_sampler_sample(c->smpl, c->handle, -1);
+        if (atomic_load(&c->cancel_requested)) {
+            return -2;
+        }
+    }
 
     if (llama_vocab_is_eog(c->vocab, c->cur) || c->n_gen >= c->max_gen) {
-        *out_len = 0;
         return 0;
     }
 
@@ -527,19 +552,10 @@ int lls_step(lls_ctx * c, char * buf, size_t cap, size_t * out_len) {
         return -1;
     }
     // len == 0 for suppressed control/unknown tokens: no bytes to emit,
-    // still decode and sample the next token below
+    // the token is still decoded on the next call
     *out_len = (size_t) len;
-
-    if (c->pos >= (int32_t) llama_n_ctx(c->handle)) {
-        return 0; // KV full: end cleanly, not an error
-    }
-    if (llama_decode(c->handle, llama_batch_get_one(&c->cur, 1)) != 0) {
-        return -1;
-    }
-    kv_append(c, c->cur);
-    c->pos += 1;
     c->n_gen += 1;
-    c->cur = llama_sampler_sample(c->smpl, c->handle, -1);
+    c->needs_decode = 1;
     return 1;
 }
 
@@ -874,5 +890,6 @@ int lls_state_load(lls_ctx * c, const char * path, char ** err) {
     free(tokens);
     c->pos = (int32_t) n_out;
     c->n_gen = 0;
+    c->needs_decode = 0;
     return 0;
 }

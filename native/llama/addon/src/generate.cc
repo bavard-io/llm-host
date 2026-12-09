@@ -198,6 +198,7 @@ class GenerateJob {
       int32_t batch_tokens = 0;
       int32_t gen_tokens = 0;
       bool have_first = false;
+      bool sent_text = false;
       double ttft_ms = 0;
       auto last_flush = prompt_done;
 
@@ -226,8 +227,11 @@ class GenerateJob {
         }
         const auto now = std::chrono::steady_clock::now();
         const double since_flush = std::chrono::duration<double, std::milli>(now - last_flush).count();
-        if (batch_tokens >= 32 || since_flush >= 16.0) {
+        // The first visible text goes out at once (TTFT, T030); later tokens batch (<= 16 ms or 32 tokens).
+        if ((!sent_text && !pending.empty()) || batch_tokens >= 32 || since_flush >= 16.0) {
+          const size_t before = pending.size();
           flush_tokens(pending, batch_tokens, false);
+          if (pending.size() < before) sent_text = true;
           last_flush = now;
         }
       }

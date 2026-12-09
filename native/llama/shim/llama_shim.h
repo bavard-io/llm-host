@@ -1,8 +1,8 @@
 // llama_shim.h - stable C11 ABI between bun:ffi and llama.cpp.
 //
 // Threading model: pull-based, single-threaded. All calls run on the JS
-// thread. Generation is stepped: each lls_step performs one decode/sample
-// iteration and returns token bytes through a caller-provided buffer.
+// thread. Generation is stepped: each lls_step returns one sampled token's
+// bytes through a caller-provided buffer, then decodes it on the next call.
 // No C worker threads and no JSCallback are used.
 //
 // Ownership rules (normative):
@@ -142,8 +142,9 @@ LLS_API int32_t lls_token_count(lls_ctx * c, const char * text);
 // lls_step returns -2. The flag is reset by the next generate_begin/continue.
 LLS_API void lls_generate_cancel(lls_ctx * c);
 
-// 1 = token decoded (out_len = byte count; may be 0 for suppressed
-// control/unknown tokens), 0 = done, -2 = cancelled, other <0 = error
+// 1 = token emitted (out_len = byte count; may be 0 for suppressed
+// control/unknown tokens), 0 = done, -2 = cancelled, other <0 = error.
+// The emitted token is decoded at the start of the next call (emit-then-decode).
 LLS_API int lls_step(lls_ctx * c, char * buf, size_t cap, size_t * out_len);
 
 // releases generation state; idempotent; NULL-safe
