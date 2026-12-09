@@ -263,6 +263,93 @@ Napi::Value Load(const Napi::CallbackInfo& info) {
 }
 
 
+
+class StateWorker : public Napi::AsyncWorker {
+ public:
+  StateWorker(Napi::Env env, int32_t slot, std::string path, bool save)
+      : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)), slot_(slot), path_(std::move(path)), save_(save) {
+    held_ = slot_acquire(slot_, slot_value_);
+  }
+  Napi::Promise Promise() { return deferred_.Promise(); }
+  void Execute() override {
+    if (!held_) {
+      code_ = "MODEL_NOT_FOUND";
+      message_ = "unknown model slot";
+      return;
+    }
+    char* err = nullptr;
+    const int rc = save_ ? lls_state_save(slot_value_.ctx, path_.c_str(), &err) : lls_state_load(slot_value_.ctx, path_.c_str(), &err);
+    if (rc != 0) {
+      message_ = take(err);
+      if (message_.empty()) message_ = save_ ? "state save failed" : "state load failed";
+      code_ = "INTERNAL";
+    }
+  }
+  void OnOK() override {
+    if (held_) slot_release(slot_);
+    Napi::Env env = Env();
+    if (!code_.empty()) {
+      deferred_.Reject(make_error(env, code_, message_));
+      return;
+    }
+    deferred_.Resolve(Napi::Boolean::New(env, true));
+  }
+  void OnError(const Napi::Error& e) override {
+    if (held_) slot_release(slot_);
+    deferred_.Reject(make_error(Env(), "INTERNAL", e.Message()));
+  }
+
+ private:
+  Napi::Promise::Deferred deferred_;
+  int32_t slot_;
+  std::string path_;
+  bool save_;
+  Slot slot_value_{};
+  bool held_ = false;
+  std::string code_, message_;
+};
+
+
+// tokenCount(slot,text): number. Tokenization is synchronous but small compared with model load/decode.
+Napi::Value TokenCount(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsString()) {
+    Napi::TypeError::New(env, "tokenCount(slot,text)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  const int32_t slot_id = info[0].As<Napi::Number>().Int32Value();
+  Slot slot;
+  if (!slot_acquire(slot_id, slot)) return Napi::Number::New(env, -1);
+  const int32_t count = lls_token_count(slot.ctx, info[1].As<Napi::String>().Utf8Value().c_str());
+  slot_release(slot_id);
+  return Napi::Number::New(env, count);
+}
+
+// stateSave(slot,path) / stateLoad(slot,path): Promise<boolean>; path is a caller-chosen temporary/validated snapshot path.
+Napi::Value StateSave(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsString()) {
+    Napi::TypeError::New(env, "stateSave(slot,path)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  auto* w = new StateWorker(env, info[0].As<Napi::Number>().Int32Value(), info[1].As<Napi::String>(), true);
+  Napi::Promise p = w->Promise();
+  w->Queue();
+  return p;
+}
+
+Napi::Value StateLoad(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsString()) {
+    Napi::TypeError::New(env, "stateLoad(slot,path)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  auto* w = new StateWorker(env, info[0].As<Napi::Number>().Int32Value(), info[1].As<Napi::String>(), false);
+  Napi::Promise p = w->Promise();
+  w->Queue();
+  return p;
+}
+
 // createContext(slot, contextSize): Promise<{slot, contextSize}> — shares the already loaded model.
 Napi::Value CreateContext(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
@@ -290,6 +377,8 @@ Napi::Value Free(const Napi::CallbackInfo& info) {
   if (s.last_model_ref) lls_model_free(s.model);
   return Napi::Boolean::New(env, true);
 }
+
+
 
 
 // grammarFromJsonSchema(schemaJson): string GBNF. Conversion is small and synchronous; generation uses it later on the worker.
@@ -338,6 +427,9 @@ Napi::Object Register(Napi::Env env, Napi::Object exports) {
   exports.Set("load", Napi::Function::New(env, Load));
   exports.Set("free", Napi::Function::New(env, Free));
   exports.Set("createContext", Napi::Function::New(env, CreateContext));
+  exports.Set("tokenCount", Napi::Function::New(env, TokenCount));
+  exports.Set("stateSave", Napi::Function::New(env, StateSave));
+  exports.Set("stateLoad", Napi::Function::New(env, StateLoad));
   exports.Set("grammarFromJsonSchema", Napi::Function::New(env, GrammarFromJsonSchema));
   exports.Set("applyChatTemplate", Napi::Function::New(env, ApplyChatTemplate));
   register_generation(env, exports);
