@@ -1,7 +1,11 @@
 // llm-host process entrypoint (spec 004 T023/T024).
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { IpcServer, typedError } from "./ipc.ts";
 import { startHttpServer, ALIASES, type HttpGenerationRequest, type HttpGenerationResult } from "./http.ts";
 import { awaitProbe, startProbe, type GpuDeviceInfo } from "./device.ts";
@@ -50,6 +54,160 @@ mkdirSync(appDataDir, { recursive: true });
 const addon = require(join(nativeDir, "llama_addon.node")) as NativeAddon;
 addon.init(nativeDir, join(nativeDir, "gpu"));
 startProbe(nativeDir);
+
+// The fabric service is supervised here, not by either extension: llm-host is already the product's engine process,
+// so both causerie-chat and causerie-fabric consume the same published fabric.json handshake. A service orphaned by an
+// engine crash is adopted through its pid instead of duplicated.
+let fabricChild: ChildProcess | null = null;
+let fabricRestart: ReturnType<typeof setTimeout> | null = null;
+let fabricMonitor: ReturnType<typeof setInterval> | null = null;
+let fabricStarting = false;
+let fabricAdoptedPid: number | null = null;
+
+interface PublishedFabric {
+  pid: number;
+  url: string;
+  token: string;
+}
+
+function publishedFabric(): PublishedFabric | null {
+  try {
+    const row = JSON.parse(readFileSync(join(runtimeDir ?? "", "fabric.json"), "utf8")) as { pid?: unknown; url?: unknown; token?: unknown };
+    if (typeof row.pid !== "number" || row.pid <= 0) return null;
+    if (typeof row.url !== "string" || !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(row.url)) return null;
+    if (typeof row.token !== "string" || row.token === "") return null;
+    return { pid: row.pid, url: row.url.replace(/\/$/, ""), token: row.token };
+  } catch {
+    return null;
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isFabricProcess(pid: number): boolean {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("fabric_service");
+  } catch {
+    return false;
+  }
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      server.close(() => resolvePort(port));
+    });
+  });
+}
+
+async function publishedFabricResponsive(published: PublishedFabric): Promise<boolean> {
+  if (!pidAlive(published.pid)) return false;
+  try {
+    const res = await fetch(`${published.url}/v1/health`, {
+      headers: { authorization: `Bearer ${published.token}` },
+      signal: AbortSignal.timeout(1500),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function watchFabricService(): void {
+  fabricMonitor ??= setInterval(() => {
+    if (state === "stopped" || fabricChild !== null || fabricRestart !== null || fabricStarting) return;
+    const published = publishedFabric();
+    if (published === null) {
+      fabricAdoptedPid = null;
+      void startFabricService();
+      return;
+    }
+    void publishedFabricResponsive(published).then((responsive) => {
+      if (responsive || state === "stopped" || fabricChild !== null) return;
+      if (fabricAdoptedPid === published.pid) fabricAdoptedPid = null;
+      void startFabricService();
+    });
+  }, 2000);
+  fabricMonitor.unref();
+}
+
+async function startFabricService(): Promise<void> {
+  if (fabricChild !== null || fabricStarting) return;
+  fabricStarting = true;
+  try {
+    const published = publishedFabric();
+    if (published !== null && await publishedFabricResponsive(published)) {
+      fabricAdoptedPid = published.pid;
+      watchFabricService();
+      return;
+    }
+    const here = dirname(fileURLToPath(import.meta.url));
+    const engineRoot = [resolve(here, "..", ".."), resolve(here, "..")].find((candidate) => existsSync(join(candidate, "fabric_service", "app.py")));
+    if (engineRoot === undefined) {
+      console.error("fabric service is not installed next to llm-host");
+      return;
+    }
+    const python = join(engineRoot, ".venv", "bin", "python");
+    const app = join(engineRoot, "fabric_service", "app.py");
+    if (!existsSync(python) || !existsSync(app)) {
+      console.error("fabric service is not installed next to llm-host");
+      return;
+    }
+    const port = await freePort();
+    const token = randomBytes(16).toString("hex");
+    const granted = process.env.FABRIC_GRANTED_ROOTS ?? appDataDir;
+    const child = spawn(python, [app], {
+      env: {
+        ...process.env,
+        FABRIC_DATA_DIR: appDataDir,
+        FABRIC_TOKEN: token,
+        FABRIC_PORT: String(port),
+        FABRIC_GRANTED_ROOTS: granted,
+        FABRIC_DOMAIN_ROOTS: process.env.FABRIC_DOMAIN_ROOTS ?? "",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    fabricChild = child;
+    fabricAdoptedPid = null;
+    child.stdout?.on("data", (data: Buffer) => {
+      for (const line of data.toString().split("\n")) if (line.trim()) console.error(`[fabric] ${line}`);
+    });
+    child.stderr?.on("data", (data: Buffer) => {
+      for (const line of data.toString().split("\n")) if (line.trim()) console.error(`[fabric] ${line}`);
+    });
+    child.on("exit", (code, signal) => {
+      if (fabricChild !== child) return;
+      fabricChild = null;
+      if (state === "stopped") return;
+      console.error(`fabric service exited: code ${code ?? "null"} signal ${signal ?? "null"}`);
+      fabricRestart ??= setTimeout(() => {
+        fabricRestart = null;
+        void startFabricService();
+      }, 1000);
+      fabricRestart.unref();
+    });
+    watchFabricService();
+  } finally {
+    fabricStarting = false;
+  }
+}
+
+process.once("exit", () => {
+  if (fabricRestart !== null) clearTimeout(fabricRestart);
+  fabricChild?.kill("SIGTERM");
+  if (fabricAdoptedPid !== null && isFabricProcess(fabricAdoptedPid)) process.kill(fabricAdoptedPid, "SIGTERM");
+});
 const slots = new ModelSlots(addon);
 const kv = new KvSnapshots(new SnapshotStore(join(appDataDir, "kv")), addon, "llm-host/1");
 const testHooks = process.env.CAUSERIE_LLM_HOST_TEST_HOOKS === "1";
@@ -386,6 +544,7 @@ async function generateForAlias(request: HttpGenerationRequest): Promise<HttpGen
 
 async function main(): Promise<void> {
   await probeDevices();
+  await startFabricService();
   const http = await startHttpServer(
     {
       device: () => firstDevice,
