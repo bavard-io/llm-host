@@ -2,7 +2,7 @@
 import { createRequire } from "node:module";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,7 @@ import { IpcServer, typedError } from "./ipc.ts";
 import { startHttpServer, ALIASES, type HttpGenerationRequest, type HttpGenerationResult } from "./http.ts";
 import { awaitProbe, startProbe, type GpuDeviceInfo } from "./device.ts";
 import { ModelSlots } from "./slots.ts";
+import { chooseModelPath } from "./modelpick.ts";
 import { KvSnapshots, SnapshotStore, entryKey } from "./kv.ts";
 import { render, renderWithChatTemplate, type PromptTurn } from "./prompt.ts";
 import { DEFAULT_GENERATION, mergeParams, validateParams } from "./params.ts";
@@ -497,14 +498,7 @@ setInterval(() => {
 }, 1000).unref();
 
 function findModelPath(): string | null {
-  if (typeof process.env.CAUSERIE_TEST_MODEL === "string" && existsSync(process.env.CAUSERIE_TEST_MODEL)) return process.env.CAUSERIE_TEST_MODEL;
-  const roots = [join(appDataDir ?? "", "models"), join(appDataDir ?? "", "data", "models")];
-  for (const root of roots) {
-    if (!existsSync(root)) continue;
-    const file = readdirSync(root).find((name) => name.endsWith(".gguf"));
-    if (file !== undefined) return join(root, file);
-  }
-  return null;
+  return chooseModelPath(appDataDir ?? "");
 }
 
 // extraction workloads write long JSON (the fabric core never sends max_tokens; found in the spec 004 parity pass:
