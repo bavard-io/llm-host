@@ -507,6 +507,10 @@ function findModelPath(): string | null {
   return null;
 }
 
+// extraction workloads write long JSON (the fabric core never sends max_tokens; found in the spec 004 parity pass:
+// a 512 ceiling truncated claims JSON mid-string)
+const DEFAULT_ALIAS_MAX_TOKENS = 4096;
+
 let cachedAliasSlot: number | null = null;
 async function generateForAlias(request: HttpGenerationRequest): Promise<HttpGenerationResult> {
   if (cachedAliasSlot === null || slots.slotInfo(cachedAliasSlot) === null) {
@@ -520,7 +524,7 @@ async function generateForAlias(request: HttpGenerationRequest): Promise<HttpGen
     {
       slot,
       messages: request.messages,
-      params: { temperature: request.temperature ?? 0, maxTokens: request.maxTokens ?? 512 },
+      params: { temperature: request.temperature ?? 0, maxTokens: request.maxTokens ?? DEFAULT_ALIAS_MAX_TOKENS },
       constraint: request.responseFormat,
     },
   );
