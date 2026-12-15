@@ -26,7 +26,7 @@ export interface HttpHost {
   aliases(): string[];
 }
 
-const ALIASES = ["local-planner", "local-planner-fallback", "local-writer", "local-fast"];
+const ALIASES = ["local-planner", "local-planner-fallback", "local-writer", "local-fast", "local-extract"];
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { "content-type": "application/json" });
