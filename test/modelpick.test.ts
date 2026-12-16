@@ -10,30 +10,30 @@ import { chooseModelPath } from "../src/modelpick.ts";
 
 function fixture(files: Record<string, number>, active?: string): string {
   const root = mkdtempSync(join(tmpdir(), "modelpick-"));
-  const models = join(root, "data", "models");
+  const models = join(root, "models");
   mkdirSync(models, { recursive: true });
   for (const [name, size] of Object.entries(files)) {
     writeFileSync(join(models, name), Buffer.alloc(size));
   }
   if (active !== undefined) {
-    writeFileSync(join(root, "data", "settings.json"), JSON.stringify({ activeModelPath: join(models, active) }));
+    writeFileSync(join(root, "settings.json"), JSON.stringify({ activeModelPath: join(models, active) }));
   }
   return root;
 }
 
 test("honors activeModelPath from settings.json when the file exists", () => {
   const root = fixture({ "small.gguf": 100, "big.gguf": 9000 }, "small.gguf");
-  assert.equal(chooseModelPath(root), join(root, "data", "models", "small.gguf"));
+  assert.equal(chooseModelPath(root), join(root, "models", "small.gguf"));
 });
 
 test("falls back to the largest .gguf, not the alphabetically first", () => {
   const root = fixture({ "aaa-small.gguf": 100, "zzz-big.gguf": 9000, "mid.gguf": 500 });
-  assert.equal(chooseModelPath(root), join(root, "data", "models", "zzz-big.gguf"));
+  assert.equal(chooseModelPath(root), join(root, "models", "zzz-big.gguf"));
 });
 
 test("ignores activeModelPath pointing at a missing file", () => {
   const root = fixture({ "big.gguf": 9000 }, "deleted.gguf");
-  assert.equal(chooseModelPath(root), join(root, "data", "models", "big.gguf"));
+  assert.equal(chooseModelPath(root), join(root, "models", "big.gguf"));
 });
 
 test("returns null when no model exists", () => {
@@ -43,6 +43,31 @@ test("returns null when no model exists", () => {
 
 test("CAUSERIE_TEST_MODEL wins over everything", () => {
   const root = fixture({ "big.gguf": 9000 }, "big.gguf");
-  const override = join(root, "data", "models", "big.gguf");
+  const override = join(root, "models", "big.gguf");
   assert.equal(chooseModelPath(root, { CAUSERIE_TEST_MODEL: override }), override);
+});
+
+test("MODELS_DIR is the primary library and beats an admin seed with the same file name", () => {
+  const root = fixture({});
+  const user = join(root, "user-models");
+  const seed = join(root, "admin-models");
+  mkdirSync(user, { recursive: true });
+  mkdirSync(seed, { recursive: true });
+  writeFileSync(join(user, "same.gguf"), Buffer.alloc(100));
+  writeFileSync(join(seed, "same.gguf"), Buffer.alloc(9000));
+  writeFileSync(join(seed, "seed-only.gguf"), Buffer.alloc(500));
+  const env = { MODELS_DIR: user, CAUSERIE_ADMIN_MODELS_DIR: seed };
+  assert.equal(chooseModelPath(root, env), join(seed, "seed-only.gguf"));
+  writeFileSync(join(user, "user-big.gguf"), Buffer.alloc(1000));
+  assert.equal(chooseModelPath(root, env), join(user, "user-big.gguf"));
+});
+
+test("an admin-seeded model is a valid fallback when the user library is empty", () => {
+  const root = fixture({});
+  const user = join(root, "empty-user-models");
+  const seed = join(root, "admin-models");
+  mkdirSync(user, { recursive: true });
+  mkdirSync(seed, { recursive: true });
+  writeFileSync(join(seed, "seed.gguf"), Buffer.alloc(500));
+  assert.equal(chooseModelPath(root, { MODELS_DIR: user, CAUSERIE_ADMIN_MODELS_DIR: seed }), join(seed, "seed.gguf"));
 });
