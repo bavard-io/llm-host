@@ -21,7 +21,7 @@ function fixture(files: Record<string, number>, active?: string): { root: string
   return { root, models };
 }
 
-test("honors activeModelPath from the current settings.json layout when the file exists", () => {
+test("honors activeModelPath from settings.json when the file exists", () => {
   const { root, models } = fixture({ "small.gguf": 100, "big.gguf": 9000 }, "small.gguf");
   assert.equal(chooseModelPath(root), join(models, "small.gguf"));
 });
@@ -55,9 +55,28 @@ test("CAUSERIE_TEST_MODEL wins over everything", () => {
   assert.equal(chooseModelPath(root, { CAUSERIE_TEST_MODEL: override }), override);
 });
 
-test("MODELS_DIR is part of the library scan for test and packaged launchers", () => {
+test("MODELS_DIR is the primary library and beats an admin seed with the same file name", () => {
   const { root } = fixture({});
-  const external = mkdtempSync(join(tmpdir(), "modelpick-external-"));
-  writeFileSync(join(external, "external.gguf"), Buffer.alloc(20));
-  assert.equal(chooseModelPath(root, { MODELS_DIR: external }), join(external, "external.gguf"));
+  const user = join(root, "user-models");
+  const seed = join(root, "admin-models");
+  mkdirSync(user, { recursive: true });
+  mkdirSync(seed, { recursive: true });
+  writeFileSync(join(user, "same.gguf"), Buffer.alloc(100));
+  writeFileSync(join(seed, "same.gguf"), Buffer.alloc(9000));
+  writeFileSync(join(seed, "seed-only.gguf"), Buffer.alloc(500));
+  const env = { MODELS_DIR: user, CAUSERIE_ADMIN_MODELS_DIR: seed };
+  assert.equal(chooseModelPath(root, env), join(seed, "seed-only.gguf"));
+  writeFileSync(join(user, "user-big.gguf"), Buffer.alloc(1000));
+  assert.equal(chooseModelPath(root, env), join(user, "user-big.gguf"));
+});
+
+test("an admin-seeded model is a valid fallback when the user library is empty", () => {
+  const { root } = fixture({});
+  const user = join(root, "empty-user-models");
+  const seed = join(root, "admin-seed");
+  mkdirSync(user, { recursive: true });
+  mkdirSync(seed, { recursive: true });
+  writeFileSync(join(seed, "seed.gguf"), Buffer.alloc(700));
+  const env = { MODELS_DIR: user, CAUSERIE_ADMIN_MODELS_DIR: seed };
+  assert.equal(chooseModelPath(root, env), join(seed, "seed.gguf"));
 });

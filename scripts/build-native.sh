@@ -60,6 +60,7 @@ find "$build" \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.d
 for f in lls_probe lls_probe.exe; do p=$(find "$build" -name "$f" -type f | head -1); [ -n "$p" ] && cp "$p" "$out/"; done
 node_file=$(find "$build" -name '*.node' -type f | head -1 || true)
 [ -n "$node_file" ] && cp "$node_file" "$out/"
+python3 "$root/packaging/rpm/fix-elf-rpath.py" "$out" >/dev/null
 printf '{"platform":"%s","llamaCpp":"%s","gpu":"%s","builtAt":"%s"}\n' "$plat" "$commit" "${CAUSERIE_GPU:-on}" \
   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$out/BUILD.json"
 echo "build-native: staged $(ls "$out" | wc -l) files -> ${out#$root/}"
