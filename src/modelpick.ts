@@ -12,7 +12,11 @@ export function chooseModelPath(appDataDir: string, env: Record<string, string |
   const override = env.CAUSERIE_TEST_MODEL;
   if (typeof override === "string" && existsSync(override)) return override;
 
-  const roots = [join(appDataDir, "models"), join(appDataDir, "data", "models")];
+  const roots = [
+    ...(typeof env.MODELS_DIR === "string" && env.MODELS_DIR ? [env.MODELS_DIR] : []),
+    join(appDataDir, "models"),
+    join(appDataDir, "data", "models"), // legacy layout kept for migrated profiles
+  ];
   const files: Array<{ path: string; size: number }> = [];
   for (const root of roots) {
     if (!existsSync(root)) continue;
@@ -26,16 +30,20 @@ export function chooseModelPath(appDataDir: string, env: Record<string, string |
       }
     }
   }
-  if (files.length === 0) return null;
 
-  try {
-    const settings = JSON.parse(readFileSync(join(appDataDir, "data", "settings.json"), "utf8")) as { activeModelPath?: string };
-    if (typeof settings.activeModelPath === "string" && settings.activeModelPath.endsWith(".gguf") && existsSync(settings.activeModelPath)) {
-      return settings.activeModelPath;
+  // The active model may have been browsed outside the model library. settings.json lives directly in
+  // APP_DATA_DIR in the current layout; the nested data/settings.json read remains for older dev profiles.
+  for (const settingsPath of [join(appDataDir, "settings.json"), join(appDataDir, "data", "settings.json")]) {
+    try {
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as { activeModelPath?: string };
+      if (typeof settings.activeModelPath === "string" && settings.activeModelPath.endsWith(".gguf") && existsSync(settings.activeModelPath)) {
+        return settings.activeModelPath;
+      }
+    } catch {
+      // no settings or unreadable — try the older layout, then fall through to largest
     }
-  } catch {
-    // no settings or unreadable — fall through to largest
   }
+  if (files.length === 0) return null;
 
   files.sort((a, b) => b.size - a.size);
   return files[0]?.path ?? null;
