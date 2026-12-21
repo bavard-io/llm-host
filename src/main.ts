@@ -7,6 +7,7 @@ import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IpcServer, typedError } from "./ipc.ts";
+import { SocketTransport } from "./sock.ts";
 import { startHttpServer, ALIASES, type HttpGenerationRequest, type HttpGenerationResult } from "./http.ts";
 import { awaitProbe, startProbe, type GpuDeviceInfo } from "./device.ts";
 import { ModelSlots } from "./slots.ts";
@@ -204,10 +205,17 @@ async function startFabricService(): Promise<void> {
   }
 }
 
+// llm-host/2: when CAUSERIE_LLM_HOST_SOCK is set the control protocol runs over a unix domain socket
+// instead of the Node IPC channel, so the engine can outlive an extension-host restart within a grace period.
+const sockPath = process.env.CAUSERIE_LLM_HOST_SOCK;
+let transport: SocketTransport | null = null;
+let requestShutdown: () => void = () => process.exit(0);
+
 process.once("exit", () => {
   if (fabricRestart !== null) clearTimeout(fabricRestart);
   fabricChild?.kill("SIGTERM");
   if (fabricAdoptedPid !== null && isFabricProcess(fabricAdoptedPid)) process.kill(fabricAdoptedPid, "SIGTERM");
+  transport?.cleanupFiles();
 });
 const slots = new ModelSlots(addon);
 const kv = new KvSnapshots(new SnapshotStore(join(appDataDir, "kv")), addon, "llm-host/1");
@@ -218,12 +226,31 @@ let firstDevice = "CPU";
 let devices: GpuDeviceInfo[] = [];
 
 function sendIpc(message: Record<string, unknown>): void {
+  if (transport !== null) {
+    transport.send(message);
+    return;
+  }
   const p = process as NodeJS.Process & { send?: (message: Record<string, unknown>) => void };
   if (typeof p.send === "function") p.send(message);
 }
 
 let ipc: IpcServer;
-const activeByRequest = new Map<string, { nativeId?: number; cancelRequested: boolean }>();
+interface GenerationRecord {
+  nativeId?: number;
+  cancelRequested: boolean;
+  text: string;
+  state: "active" | "complete" | "error";
+  stats?: { promptTokens: number; genTokens: number; ttftMs: number; tokPerSec: number; reusedTokens: number };
+  error?: { code: string; message: string; partialText: string };
+}
+const activeByRequest = new Map<string, GenerationRecord>();
+const GENERATION_RESULT_RETENTION_MS = 10 * 60 * 1000;
+function retireGeneration(requestId: string): void {
+  setTimeout(() => activeByRequest.delete(requestId), GENERATION_RESULT_RETENTION_MS).unref();
+}
+function newGenerationRecord(): GenerationRecord {
+  return { cancelRequested: false, text: "", state: "active" };
+}
 const queues = new Map<number, Promise<void>>();
 const keySlots = new Map<string, number>();
 let nextInternalRequest = 1;
@@ -345,15 +372,27 @@ function startNativeGeneration(run: GenerationRun): Promise<string> {
             if (event.type === "token") {
               const text = event.text ?? "";
               content += text;
+              if (active !== undefined) active.text += text;
               run.onToken?.(text, event.n ?? 0);
               return;
             }
             if (event.type === "done" && event.stats !== undefined) {
+              if (active !== undefined) {
+                active.state = "complete";
+                active.stats = event.stats;
+                retireGeneration(run.requestKey);
+              }
               run.onDone?.(event.stats);
               resolve(content);
               return;
             }
             const code = classifyGenerationError(event.code, event.message);
+            if (active !== undefined) {
+              active.state = "error";
+              active.error = { code, message: event.message ?? "generation failed", partialText: event.partialText ?? content };
+              active.text = event.partialText ?? content;
+              retireGeneration(run.requestKey);
+            }
             run.onError?.(code, event.message ?? "generation failed", event.partialText ?? content);
             reject(Object.assign(new Error(event.message ?? "generation failed"), { code }));
           },
@@ -415,7 +454,12 @@ async function prepareGeneration(params: Record<string, unknown>): Promise<{ slo
 async function handleMethod(method: string, params: Record<string, unknown>): Promise<unknown> {
   switch (method) {
     case "engine.info":
-      return { version: "llm-host/1", device: firstDevice, devices, backends: ["CPU", devices.length > 0 ? "Vulkan" : null].filter((x) => x !== null), slots: slots.stats().entries };
+      return { version: sockPath !== undefined ? "llm-host/2" : "llm-host/1", pid: process.pid, device: firstDevice, devices, backends: ["CPU", devices.length > 0 ? "Vulkan" : null].filter((x) => x !== null), slots: slots.stats().entries };
+    case "engine.shutdown":
+      // /2 addition: graceful client-requested shutdown. The reply is sent first; the exit follows on a
+      // short delay so the response can flush over the socket.
+      setTimeout(() => requestShutdown(), 150).unref();
+      return null;
     case "model.meta":
       return modelMeta(typeof params.path === "string" ? params.path : "");
     case "model.load":
@@ -435,7 +479,7 @@ async function handleMethod(method: string, params: Record<string, unknown>): Pr
       const requestId = typeof params.requestId === "string" ? params.requestId : `request-${nextInternalRequest++}`;
       try {
         const prepared = await prepareGeneration(params);
-        activeByRequest.set(requestId, { cancelRequested: false });
+        activeByRequest.set(requestId, newGenerationRecord());
         setImmediate(() => ipc.event("phase", { requestId, phase: "answer" }));
         void startNativeGeneration({
           requestKey: requestId,
@@ -446,12 +490,23 @@ async function handleMethod(method: string, params: Record<string, unknown>): Pr
           ...(prepared.key !== undefined ? { key: prepared.key } : {}),
           onToken: (text, n) => ipc.event("token.batch", { requestId, text, n }),
           onDone: (stats) => {
+            const record = activeByRequest.get(requestId);
+            if (record !== undefined) {
+              record.state = "complete";
+              record.stats = stats;
+              retireGeneration(requestId);
+            }
             ipc.event("generate.done", { requestId, stats });
-            activeByRequest.delete(requestId);
           },
           onError: (code, message, partialText) => {
+            const record = activeByRequest.get(requestId);
+            if (record !== undefined) {
+              record.state = "error";
+              record.error = { code, message, partialText };
+              record.text = partialText;
+              retireGeneration(requestId);
+            }
             ipc.event("generate.error", { requestId, code, message, partialText });
-            activeByRequest.delete(requestId);
           },
         }).catch(() => undefined);
         return { accepted: true };
@@ -459,6 +514,18 @@ async function handleMethod(method: string, params: Record<string, unknown>): Pr
         if (testHooks && typeof params._testFault === "string") throw error;
         throw error;
       }
+    }
+    case "generate.status": {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const record = activeByRequest.get(requestId);
+      if (record === undefined) throw typedError("GENERATION_NOT_FOUND", `unknown generation ${requestId}`);
+      return {
+        requestId,
+        state: record.state,
+        text: record.text,
+        ...(record.stats !== undefined ? { stats: record.stats } : {}),
+        ...(record.error !== undefined ? { error: record.error } : {}),
+      };
     }
     case "generate.cancel": {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
@@ -504,6 +571,8 @@ function findModelPath(): string | null {
 // extraction workloads write long JSON (the fabric core never sends max_tokens; found in the spec 004 parity pass:
 // a 512 ceiling truncated claims JSON mid-string)
 const DEFAULT_ALIAS_MAX_TOKENS = 4096;
+const configuredAliasMaxTokens = Number(process.env.CAUSERIE_ALIAS_MAX_TOKENS ?? "");
+const aliasMaxTokens = Number.isInteger(configuredAliasMaxTokens) && configuredAliasMaxTokens > 0 ? configuredAliasMaxTokens : DEFAULT_ALIAS_MAX_TOKENS;
 
 let cachedAliasSlot: number | null = null;
 async function generateForAlias(request: HttpGenerationRequest): Promise<HttpGenerationResult> {
@@ -518,12 +587,12 @@ async function generateForAlias(request: HttpGenerationRequest): Promise<HttpGen
     {
       slot,
       messages: request.messages,
-      params: { temperature: request.temperature ?? 0, maxTokens: request.maxTokens ?? DEFAULT_ALIAS_MAX_TOKENS },
+      params: { temperature: request.temperature ?? 0, maxTokens: request.maxTokens ?? aliasMaxTokens },
       constraint: request.responseFormat,
     },
   );
   const key = `http-${nextInternalRequest++}`;
-  activeByRequest.set(key, { cancelRequested: false });
+  activeByRequest.set(key, newGenerationRecord());
   let stats = { promptTokens: 0, genTokens: 0, ttftMs: 0, tokPerSec: 0, reusedTokens: 0 };
   const content = await startNativeGeneration({
     requestKey: key,
@@ -541,6 +610,19 @@ async function generateForAlias(request: HttpGenerationRequest): Promise<HttpGen
 }
 
 async function main(): Promise<void> {
+  // Publish the control socket before the slower device/fabric/http startup. A replacement extension
+  // host can then adopt the engine immediately and observe heartbeats in the "starting" state instead
+  // of mistaking normal initialization for a dead engine.
+  if (sockPath !== undefined) {
+    const graceSeconds = Number(process.env.CAUSERIE_LLM_HOST_DISCONNECT_GRACE_S ?? "30");
+    transport = new SocketTransport({
+      path: sockPath,
+      graceMs: (Number.isFinite(graceSeconds) && graceSeconds > 0 ? graceSeconds : 30) * 1000,
+      onMessage: (message, conn) => void ipc.handle(message, (reply) => transport?.sendTo(conn, reply)),
+      onIdleTimeout: () => requestShutdown(),
+    });
+    await transport.listen();
+  }
   await probeDevices();
   await startFabricService();
   const http = await startHttpServer(
@@ -554,9 +636,12 @@ async function main(): Promise<void> {
   );
   state = "ready";
   const shutdown = () => {
+    if (state === "stopped") return;
     state = "stopped";
+    transport?.close();
     void http.close().finally(() => process.exit(0));
   };
+  requestShutdown = shutdown;
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 }
