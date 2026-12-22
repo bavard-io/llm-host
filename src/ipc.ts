@@ -18,16 +18,16 @@ export class IpcServer {
     this.handler = handler;
   }
 
-  async handle(message: unknown): Promise<void> {
+  async handle(message: unknown, send: IpcSend = this.send): Promise<void> {
     if (typeof message !== "object" || message === null) return;
     const request = message as IpcRequest;
     if (typeof request.method !== "string" || request.id === undefined) return;
     try {
       const result = await this.handler(request.method, request.params ?? {});
-      this.send({ id: request.id, ok: true, result: result ?? null });
+      send({ id: request.id, ok: true, result: result ?? null });
     } catch (error) {
       const e = error as { code?: unknown; message?: unknown; hint?: unknown };
-      this.send({
+      send({
         id: request.id,
         ok: false,
         error: {

@@ -58,3 +58,40 @@ context.
 
 `tests/contract/test_llm_host_ipc.py` (IPC table above) and the existing local-llm conformance suite run against `llm-host`.
 `tests/integration/llm_host_crash.py` kills the process 20 times mid-stream (SC-002).
+
+# Contract: `llm-host/2` (unix socket transport)
+
+`llm-host/2` is additive over `/1`. When `CAUSERIE_LLM_HOST_SOCK` is set in the environment, the control protocol runs over a
+unix domain socket at that path instead of the Node IPC channel. When the variable is absent the `/1` Node IPC mode applies
+unchanged; everything else in `/1` (heartbeat cadence, `model.json`, fabric supervision, `local-llm/1` HTTP) is unaffected.
+
+## Socket transport
+
+- Framing is newline-delimited JSON in both directions: one message per line, no length prefix. Request, response and event
+  shapes are exactly the `/1` shapes (`{id, method, params}`, `{id, ok, result|error}`, `{event, params}`).
+- The engine accepts one client at a time; extra simultaneous connections are closed. A stale socket file is removed before
+  listening. The socket is chmod `0600` where the platform supports it.
+- While running, the engine writes its process id to `<socket>.pid` (one line, mode `0600`). Both the socket and the pid file
+  are removed on clean exit.
+- Events emitted while no client is connected are buffered in memory and replayed, in order, immediately after the next client
+  connects. Responses to requests are never buffered. `heartbeat` events are never buffered. The buffer is bounded (256 events,
+  oldest dropped) — enough to cover a normal extension-host relaunch window.
+- Reconnect grace: before the first client connects the engine never shuts itself down. Once at least one client has connected,
+  if no client remains connected for `CAUSERIE_LLM_HOST_DISCONNECT_GRACE_S` seconds (default 30) the engine shuts down cleanly.
+  A reconnect inside the window cancels the shutdown. This prevents orphaned engines after a real application quit while
+  tolerating a quick extension-host relaunch.
+
+## Method additions in `/2`
+
+| Method | Params | Result |
+|---|---|---|
+| `engine.shutdown` | — | `null`, then the engine performs the same clean shutdown as on `SIGTERM` (reply is delivered before exit) |
+
+`engine.info` additionally reports `pid` (the engine process id) in its result. Both additions are also present in `/1` Node IPC
+mode; they are contractually required only in `/2`.
+
+## Conformance
+
+`engine/llm-host/test/sock.test.ts` covers framing, event buffering and replay, the heartbeat/response buffering exclusions,
+single-client enforcement, the grace timeout, reconnect cancellation, and pid file lifecycle — without a GGUF model. The `/1`
+suite `tests/contract/test_llm_host_ipc.py` must keep passing unchanged in Node IPC mode.
