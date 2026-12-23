@@ -11,6 +11,7 @@ import { SocketTransport } from "./sock.ts";
 import { startHttpServer, ALIASES, type HttpGenerationRequest, type HttpGenerationResult } from "./http.ts";
 import { awaitProbe, startProbe, type GpuDeviceInfo } from "./device.ts";
 import { ModelSlots } from "./slots.ts";
+import { FabricRestartPolicy } from "./fabric-restart.ts";
 import { chooseModelPath } from "./modelpick.ts";
 import { KvSnapshots, SnapshotStore, entryKey } from "./kv.ts";
 import { render, renderWithChatTemplate, type PromptTurn } from "./prompt.ts";
@@ -65,6 +66,7 @@ let fabricRestart: ReturnType<typeof setTimeout> | null = null;
 let fabricMonitor: ReturnType<typeof setInterval> | null = null;
 let fabricStarting = false;
 let fabricAdoptedPid: number | null = null;
+const fabricRestartPolicy = new FabricRestartPolicy();
 
 interface PublishedFabric {
   pid: number;
@@ -128,7 +130,7 @@ async function publishedFabricResponsive(published: PublishedFabric): Promise<bo
 
 function watchFabricService(): void {
   fabricMonitor ??= setInterval(() => {
-    if (state === "stopped" || fabricChild !== null || fabricRestart !== null || fabricStarting) return;
+    if (state === "stopped" || fabricChild !== null || fabricRestart !== null || fabricStarting || fabricRestartPolicy.gaveUp) return;
     const published = publishedFabric();
     if (published === null) {
       fabricAdoptedPid = null;
@@ -181,6 +183,7 @@ async function startFabricService(): Promise<void> {
       stdio: ["ignore", "pipe", "pipe"],
     });
     fabricChild = child;
+    const startedAt = performance.now();
     fabricAdoptedPid = null;
     child.stdout?.on("data", (data: Buffer) => {
       for (const line of data.toString().split("\n")) if (line.trim()) console.error(`[fabric] ${line}`);
@@ -193,10 +196,15 @@ async function startFabricService(): Promise<void> {
       fabricChild = null;
       if (state === "stopped") return;
       console.error(`fabric service exited: code ${code ?? "null"} signal ${signal ?? "null"}`);
+      const delay = fabricRestartPolicy.onExit(performance.now() - startedAt);
+      if (delay === null) {
+        console.error("fabric service keeps exiting during startup; not relaunching it again until the app restarts");
+        return;
+      }
       fabricRestart ??= setTimeout(() => {
         fabricRestart = null;
         void startFabricService();
-      }, 1000);
+      }, delay);
       fabricRestart.unref();
     });
     watchFabricService();
