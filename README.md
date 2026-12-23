@@ -31,7 +31,7 @@ It offers two interfaces, described in [contracts/](contracts/):
 
 ## Run from npm
 
-Needs Node.js 24 or newer on 64-bit Intel/AMD Linux (glibc). The package is not published yet; `npm pack` makes one to try.
+Needs Node.js 24 or newer on 64-bit Intel/AMD Linux (glibc).
 
 ```sh
 npx @bavard-io/souffleur model.gguf
