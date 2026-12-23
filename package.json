@@ -1,14 +1,30 @@
 {
-  "name": "llm-host",
-  "description": "Model engine process (contract contracts/llm-host.md): direct llama.cpp via the N-API addon; llm-host/1 IPC + local-llm/1 HTTP.",
+  "name": "@bavard-io/souffleur",
+  "description": "Local model host: runs GGUF models through llama.cpp in one Node.js process, with an OpenAI-compatible loopback API",
   "version": "0.1.0",
-  "private": true,
   "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bavard-io/souffleur.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=24"
   },
   "main": "./dist/main.js",
+  "bin": {
+    "souffleur": "bin/souffleur.mjs"
+  },
+  "files": [
+    "bin/",
+    "dist/main.js",
+    "native/linux-x64/",
+    "native/llama/LICENSE.llama.cpp",
+    "contracts/"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node24 --outfile=dist/main.js --external:*.node && esbuild src/harness.ts --bundle --platform=node --format=esm --target=node24 --outdir=dist --external:*.node",
