@@ -6,8 +6,8 @@ A local model host: one Node.js process that runs GGUF models through llama.cpp,
 It was extracted, with its history, from `causerie-code` (`engine/llm-host`, `engine/native/llama`). The prebuilt native
 libraries came from the copy in `spec-agents` (`host/`).
 
-This repository was called `llm-host` until 2026-12-23. That is still the technical name: the package, the `llm-host/2`
-control protocol, its socket and its environment variables keep it, so existing clients need no change.
+This repository was called `llm-host` until 2026-12-23. That is still the technical name: the `llm-host/2` control
+protocol, its socket and its environment variables keep it, so existing clients need no change.
 
 It offers two interfaces, described in [contracts/](contracts/):
 
@@ -19,6 +19,7 @@ It offers two interfaces, described in [contracts/](contracts/):
 
 | Path | Contents |
 |---|---|
+| `bin/souffleur.mjs` | Command line of the npm package |
 | `src/`, `test/` | TypeScript sources and their tests |
 | `dist/main.js` | Bundled entry point; committed, so users need no build step |
 | `native/linux-x64/` | Prebuilt llama.cpp libraries and addon (CPU variants and Vulkan); committed |
@@ -28,7 +29,17 @@ It offers two interfaces, described in [contracts/](contracts/):
 | `harness/` | Model-loading reliability harness |
 | `versions.json` | Pinned llama.cpp, Electron and toolchain versions |
 
-## Run
+## Run from npm
+
+Needs Node.js 24 or newer on 64-bit Intel/AMD Linux (glibc). The package is not published yet; `npm pack` makes one to try.
+
+```sh
+npx @bavard-io/souffleur model.gguf
+```
+
+The address and token are written to `$XDG_RUNTIME_DIR/souffleur/model.json`. `--help` lists the options.
+
+## Run for an application
 
 ```sh
 CZ_NATIVE_DIR=$PWD/native/linux-x64 \
@@ -53,7 +64,8 @@ scripts/build-native.sh                            # CAUSERIE_GPU=off for CPU on
 ```
 
 `build-native.sh` writes to `native/out/<platform>/`, which is ignored. Set `CZ_NATIVE_DIR` to test that build. The
-libraries in `native/linux-x64/` are replaced deliberately, not by every build.
+libraries in `native/linux-x64/` are replaced deliberately, not by every build. After replacing them, run
+`scripts/flatten-native.sh native/linux-x64`: npm drops symlinks, so each library is stored under the name the loader uses.
 
 ## Licence
 
