@@ -1,7 +1,7 @@
 {
   "name": "causerie-llm-host-g1-harness",
-  "description": "Plain Electron at the shell's version, only for the G1 utilityProcess arm (spec 004 T009). Never shipped.",
+  "description": "Plain Electron, only for the G1 utilityProcess arm (spec 004 T009). Never shipped.",
   "private": true,
-  "license": "UNLICENSED",
-  "devDependencies": { "electron": "43.7.7" }
+  "license": "MIT",
+  "devDependencies": { "electron": "43.8.1" }
 }

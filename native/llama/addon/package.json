@@ -8,7 +8,7 @@
     "build": "../../../../scripts/build-native.sh"
   },
   "devDependencies": {
-    "cmake-js": "8.0.1",
+    "cmake-js": "9.0.0",
     "node-addon-api": "8.9.2"
   }
 }
