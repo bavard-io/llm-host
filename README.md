@@ -1,8 +1,13 @@
-# llm-host
+# Souffleur
+
+Named after the theatre prompter, who feeds actors their lines from out of sight.
 
 A local model host: one Node.js process that runs GGUF models through llama.cpp, with no proxy or external service.
 It was extracted, with its history, from `causerie-code` (`engine/llm-host`, `engine/native/llama`). The prebuilt native
 libraries came from the copy in `spec-agents` (`host/`).
+
+This repository was called `llm-host` until 2026-12-23. That is still the technical name: the package, the `llm-host/2`
+control protocol, its socket and its environment variables keep it, so existing clients need no change.
 
 It offers two interfaces, described in [contracts/](contracts/):
 
