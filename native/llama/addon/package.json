@@ -3,7 +3,7 @@
   "description": "N-API addon over the llama shim (spec 004 T008, research R3). Built by scripts/build-native.sh with cmake-js against the shell's Electron headers (versions.json electron).",
   "version": "0.1.0",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "scripts": {
     "build": "../../../../scripts/build-native.sh"
   },

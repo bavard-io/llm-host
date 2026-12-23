@@ -49,7 +49,7 @@ not change production behaviour.
 
 ## `local-llm/1` serving
 
-`llm-host` implements `engine/contracts/local-llm-endpoint.md` unchanged (aliases, `json_object` / `json_schema` via grammar, SSE,
+`llm-host` implements `contracts/local-llm-endpoint.md` unchanged (aliases, `json_object` / `json_schema` via grammar, SSE,
 per-model queue, 504 on timeout, bearer key). Aliases resolve to loaded slots through the roles in settings; an alias whose model is not
 loaded is loaded on demand into a free slot, or the request queues. Pack requests use the pack context of the slot, never the chat
 context.
@@ -92,6 +92,6 @@ mode; they are contractually required only in `/2`.
 
 ## Conformance
 
-`engine/llm-host/test/sock.test.ts` covers framing, event buffering and replay, the heartbeat/response buffering exclusions,
+`test/sock.test.ts` covers framing, event buffering and replay, the heartbeat/response buffering exclusions,
 single-client enforcement, the grace timeout, reconnect cancellation, and pid file lifecycle — without a GGUF model. The `/1`
 suite `tests/contract/test_llm_host_ipc.py` must keep passing unchanged in Node IPC mode.

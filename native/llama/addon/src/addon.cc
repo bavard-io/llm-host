@@ -1,5 +1,5 @@
 // N-API addon over the llama shim — spec 004 T008 (minimal: init, meta, load, free).
-// Rules (research R3, contract engine/contracts/llm-host.md):
+// Rules (research R3, contract contracts/llm-host.md):
 //  - model loading never runs on the JS thread (AsyncWorker);
 //  - errors are typed codes on a rejected promise ({code, message}); no C++ exception crosses N-API;
 //  - every shim-allocated string is freed; a model is freed when its context cannot be created.

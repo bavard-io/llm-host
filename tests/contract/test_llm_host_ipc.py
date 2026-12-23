@@ -3,6 +3,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -11,9 +12,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = ROOT / "tests/contract/llm_host_bridge.mjs"
-SHELL = Path(os.environ.get("CAUSERIE_SHELL", ROOT / "shell/build/causerie-linux-x64/causerie"))
-MAIN = Path(os.environ.get("CAUSERIE_LLM_HOST_MAIN", ROOT / "engine/llm-host/dist/main.js"))
-NATIVE = Path(os.environ.get("CZ_NATIVE_DIR", ROOT / "engine/native/out/linux-x64"))
+SHELL = Path(os.environ.get("CAUSERIE_SHELL") or shutil.which("node") or "node")  # stock Node, or the Causerie shell
+MAIN = Path(os.environ.get("CAUSERIE_LLM_HOST_MAIN", ROOT / "dist/main.js"))
+NATIVE = Path(os.environ.get("CZ_NATIVE_DIR", ROOT / "native/linux-x64"))
 MODEL = os.environ.get("CAUSERIE_TEST_MODEL")
 
 model_required = pytest.mark.skipif(not MODEL or not Path(MODEL).exists(), reason="set CAUSERIE_TEST_MODEL to a small GGUF")
@@ -111,7 +112,7 @@ class Bridge:
 @pytest.fixture
 def bridge(tmp_path):
     if not (BRIDGE.exists() and SHELL.exists() and MAIN.exists() and NATIVE.exists()):
-        pytest.skip("build the shell, engine/llm-host dist/main.js and native output first")
+        pytest.skip("build dist/main.js and the native output first")
     b = Bridge(tmp_path)
     try:
         yield b
@@ -318,7 +319,7 @@ def test_generation_test_faults_are_typed_errors(bridge, code):
 
 
 def test_contract_surface_is_the_tested_set():
-    contract = (ROOT / "engine/contracts/llm-host.md").read_text()
+    contract = (ROOT / "contracts/llm-host.md").read_text()
     methods = set(re.findall(r"^\| `(engine\.info|model\.meta|model\.load|model\.unload|generate\.start|generate\.cancel|state\.save` / `state\.drop|tokens\.count)`", contract, re.M))
     expected_methods = {"engine.info", "model.meta", "model.load", "model.unload", "generate.start", "generate.cancel", "state.save` / `state.drop", "tokens.count"}
     assert methods == expected_methods

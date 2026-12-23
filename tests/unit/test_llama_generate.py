@@ -7,13 +7,13 @@ import subprocess
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-NATIVE = Path(os.environ.get("CZ_NATIVE_DIR", ROOT / "engine/native/out/linux-x64"))
+NATIVE = Path(os.environ.get("CZ_NATIVE_DIR", ROOT / "native/linux-x64"))
 MODEL = os.environ.get("CAUSERIE_TEST_MODEL")
 ADDON = NATIVE / "llama_addon.node"
 
 pytestmark = pytest.mark.skipif(
     not (ADDON.exists() and MODEL and Path(MODEL).exists()),
-    reason="build engine/native output and set CAUSERIE_TEST_MODEL to a small GGUF",
+    reason="build the native output and set CAUSERIE_TEST_MODEL to a small GGUF",
 )
 
 

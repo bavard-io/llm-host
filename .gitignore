@@ -1,0 +1,8 @@
+node_modules/
+dist/*
+!dist/main.js
+native/llama/vendor/
+native/build/
+native/out/
+__pycache__/
+.pytest_cache/

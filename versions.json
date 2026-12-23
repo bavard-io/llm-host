@@ -1,0 +1,21 @@
+{
+  "node": "24.18.0",
+  "llamaCpp": {
+    "repo": "https://github.com/ggml-org/llama.cpp",
+    "commit": "9d7b2d7397155e83934b71c01224a69516b19a2c",
+    "describe": "v0.9.0-175-g9d7b2d739"
+  },
+  "electron": {
+    "version": "43.7.7",
+    "nodeModuleVersion": 148,
+    "source": "Electron version of the Causerie shell; the addon is N-API, so stock Node loads it too"
+  },
+  "nodeAddonApi": "8.9.2",
+  "cmakeJs": "8.0.1",
+  "causerieShim": {
+    "repo": "https://github.com/marcionicolau/causerie",
+    "commit": "dbc3756ef19b194f934e253f0fe70941e631cb5c",
+    "path": "src/native/shim",
+    "note": "copied into native/llama/shim, owned here"
+  }
+}

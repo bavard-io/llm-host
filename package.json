@@ -1,9 +1,9 @@
 {
-  "name": "causerie-llm-host",
-  "description": "Model engine process (spec 004, contract engine/contracts/llm-host.md): direct llama.cpp via the N-API addon; llm-host/1 IPC + local-llm/1 HTTP.",
+  "name": "llm-host",
+  "description": "Model engine process (contract contracts/llm-host.md): direct llama.cpp via the N-API addon; llm-host/1 IPC + local-llm/1 HTTP.",
   "version": "0.1.0",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=24"

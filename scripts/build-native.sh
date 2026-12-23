@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # build-native.sh — build the native llama engine for llm-host (spec 004 T005).
-#   scripts/build-native.sh            libs + shim + probe (+ the N-API addon once engine/native/llama/addon is set up)
+#   scripts/build-native.sh            libs + shim + probe (+ the N-API addon once native/llama/addon is set up)
 #   CAUSERIE_GPU=off scripts/build-native.sh   CPU-only (machines without the Vulkan SDK)
-# Fetches llama.cpp at the commit pinned in versions.json (build-time network only), builds under engine/native/build/<plat>,
-# stages runtime files to engine/native/out/<plat>/ (GPU backend under gpu/, so a CPU-only backend scan never touches it).
+# Fetches llama.cpp at the commit pinned in versions.json (build-time network only), builds under native/build/<plat>,
+# stages runtime files to native/out/<plat>/ (GPU backend under gpu/, so a CPU-only backend scan never touches it).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-src=$root/engine/native/llama
+src=$root/native/llama
 vendor=$src/vendor/llama.cpp
 
 missing=()
@@ -21,8 +21,8 @@ if ((${#missing[@]})); then echo "build-native: missing prerequisite: ${missing[
 case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; MINGW*|MSYS*|CYGWIN*) os=win32 ;; *) echo "unsupported OS" >&2; exit 1 ;; esac
 case "$(uname -m)" in x86_64|amd64) arch=x64 ;; arm64|aarch64) arch=arm64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac
 plat=$os-$arch
-build=$root/engine/native/build/$plat
-out=$root/engine/native/out/$plat
+build=$root/native/build/$plat
+out=$root/native/out/$plat
 
 commit=$(python3 -c "import json;print(json.load(open('$root/versions.json'))['llamaCpp']['commit'])")
 if [ ! -d "$vendor/.git" ] || [ "$(git -C "$vendor" rev-parse HEAD 2>/dev/null)" != "$commit" ]; then
@@ -60,7 +60,7 @@ find "$build" \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.d
 for f in lls_probe lls_probe.exe; do p=$(find "$build" -name "$f" -type f | head -1); [ -n "$p" ] && cp "$p" "$out/"; done
 node_file=$(find "$build" -name '*.node' -type f | head -1 || true)
 [ -n "$node_file" ] && cp "$node_file" "$out/"
-python3 "$root/packaging/rpm/fix-elf-rpath.py" "$out" >/dev/null
+python3 "$root/scripts/fix-elf-rpath.py" "$out" >/dev/null
 printf '{"platform":"%s","llamaCpp":"%s","gpu":"%s","builtAt":"%s"}\n' "$plat" "$commit" "${CAUSERIE_GPU:-on}" \
   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$out/BUILD.json"
 echo "build-native: staged $(ls "$out" | wc -l) files -> ${out#$root/}"

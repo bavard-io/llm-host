@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # run-g1.sh — gate G1 runner (spec 004 T009/T010, research R1). N load attempts per process type, one fresh process each.
-#   engine/llm-host/harness/run-g1.sh --model <gguf> [--runs 10] [--gpu-layers 0|-1] [--ctx 4096] [--types "node-mode utility node"]
+#   harness/run-g1.sh --model <gguf> [--runs 10] [--gpu-layers 0|-1] [--ctx 4096] [--types "node-mode utility node"]
 # Output: JSON lines on stdout (one per attempt) with the exit status; core dumps are left to systemd-coredump (coredumpctl).
 set -uo pipefail
-root=$(cd "$(dirname "$0")/../../.." && pwd)
-host=$root/engine/llm-host
-native=$root/engine/native/out/linux-x64
-shell_bin=${CZ_APP:-$root/shell/build/causerie-linux-x64}/causerie
-model=""; runs=10; gpu=0; ctx=4096; repack=0; types="node-mode utility node"
+root=$(cd "$(dirname "$0")/.." && pwd)
+host=$root
+native=${CZ_NATIVE_DIR:-$root/native/linux-x64}
+shell_bin=${CZ_APP:+$CZ_APP/causerie}   # the Causerie shell; needed only for node-mode
+model=""; runs=10; gpu=0; ctx=4096; repack=0; types="node"
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) model=$2; shift 2 ;; --runs) runs=$2; shift 2 ;; --gpu-layers) gpu=$2; shift 2 ;;
