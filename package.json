@@ -1,0 +1,22 @@
+{
+  "name": "llm-host",
+  "description": "Model engine process (contract contracts/llm-host.md): direct llama.cpp via the N-API addon; llm-host/1 IPC + local-llm/1 HTTP.",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./dist/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node24 --outfile=dist/main.js --external:*.node && esbuild src/harness.ts --bundle --platform=node --format=esm --target=node24 --outdir=dist --external:*.node",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0"
+  }
+}
